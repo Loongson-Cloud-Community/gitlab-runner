@@ -140,7 +140,7 @@ ${BASE_BINARY_PATH}-fips-docker: $(HELPER_GO_FILES)
 
 ${BASE_BINARY_PATH}.%: APP_NAME := "gitlab-runner-helper"
 ${BASE_BINARY_PATH}.%: $(HELPER_GO_FILES) $(GOX)
-	$(GOX) -osarch=$(GO_ARCH_$*) -ldflags "$(GO_LDFLAGS)" -output=$@ $(PKG)/apps/gitlab-runner-helper
+	$(GOX) -osarch=linux/loong64 -ldflags "$(GO_LDFLAGS)" -output=$@ $(PKG)/apps/gitlab-runner-helper
 
 # Build the Runner Helper tar files for host platform.
 .PHONY: _helper-dockerarchive-host

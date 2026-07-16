@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 
-set -eEo pipefail
+#set -eEo pipefail
+set -ev
 
-ARCH=$(if [ "$1" == "ppc64le" ]; then echo "ppc64el"; else echo "$1"; fi)
+#ARCH=$(if [ "$1" == "ppc64le" ]; then echo "ppc64el"; else echo "$1"; fi)
+curl -L -o /usr/bin/gitlab-runner  https://github.com/Loongson-Cloud-Community/gitlab-runner/releases/download/v17.5.2/gitlab-runner-linux-loong64-static
 
-dpkg -i "/tmp/gitlab-runner_${ARCH}.deb"
-apt-get update
-apt-get -f install -y
-rm -rf /var/lib/apt/lists/*
-rm "/tmp/gitlab-runner_${ARCH}.deb"
+#dpkg -i "/tmp/gitlab-runner_${ARCH}.deb"
+#apt-get update
+#apt-get -f install -y
+#rm -rf /var/lib/apt/lists/*
+#rm "/tmp/gitlab-runner_${ARCH}.deb"
+
+chmod +x /usr/bin/gitlab-runner
+ln -s /usr/bin/gitlab-runner /usr/bin/gitlab-ci-multi-runner

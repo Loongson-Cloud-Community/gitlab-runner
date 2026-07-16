@@ -1,20 +1,17 @@
-ARG BASE_IMAGE
+#ARG BASE_IMAGE
 
-FROM $BASE_IMAGE AS dumb_init
-
-ARG DUMB_INIT_VERSION
+FROM cr.loongnix.cn/library/alpine:3.11 AS dumb_init
 
 RUN apk update && \
     apk upgrade --no-cache && \
     apk add --no-cache -u ca-certificates bash git git-lfs
 
-RUN apk add --no-cache -u gcc build-base make && \
-    mkdir -p /tmp/dumb-init && \
-    cd /tmp/dumb-init && \
-    git clone --branch v${DUMB_INIT_VERSION} https://github.com/Yelp/dumb-init.git /tmp/dumb-init && \
-    make
+RUN mkdir /tmp/dumb-init && \
+    wget -nv "https://github.com/Loongson-Cloud-Community/dumb-init/releases/download/v1.2.2/dumb-init-loongarch64" -O /tmp/dumb-init/dumb-init && \
+    chmod +x /tmp/dumb-init/dumb-init
 
-FROM $BASE_IMAGE
+FROM cr.loongnix.cn/library/alpine:3.11
+
 
 # gitlab-runner-helper will try to resolve `sh` from the path. We ensure the PATH is populated by default, as some container runtimes do no longer set a default (e.g. containerd v1.2.8)
 ENV PATH="${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"

@@ -201,7 +201,7 @@ test-docker-image:
 
 build-and-deploy: ARCH ?= amd64
 build-and-deploy:
-	$(MAKE) runner-and-helper-bin BUILD_PLATFORMS="-osarch=linux/$(ARCH)"
+	$(MAKE) runner-and-helper-bin BUILD_PLATFORMS="-osarch=linux/loong64"
 	$(MAKE) package-deb-arch ARCH=$(ARCH) PACKAGE_ARCH=$(ARCH)
 	@[ -z "$(SERVER)" ] && echo "SERVER variable not specified!" && exit 1
 	scp out/deb/$(PACKAGE_NAME)_$(ARCH).deb $(SERVER):
@@ -209,7 +209,7 @@ build-and-deploy:
 
 build-and-deploy-binary: ARCH ?= amd64
 build-and-deploy-binary:
-	$(MAKE) runner-bin BUILD_PLATFORMS="-osarch=linux/$(ARCH)"
+	$(MAKE) runner-bin BUILD_PLATFORMS="-osarch=linux/loong64"
 	@[ -z "$(SERVER)" ] && echo "SERVER variable not specified!" && exit 1
 	scp out/binaries/$(PACKAGE_NAME)-linux-$(ARCH) $(SERVER):/usr/bin/gitlab-runner
 
@@ -339,7 +339,9 @@ $(GOCOVER_COBERTURA):
 	go install github.com/boumenot/gocover-cobertura@v1.2.0
 
 $(GOX):
-	go install github.com/mitchellh/gox@9f712387e2d2c810d99040228f89ae5bb5dd21e5
+	wget -nv "https://github.com/Loongson-Cloud-Community/gox/releases/download/v1.0.1/gox" -O /usr/bin/gox
+	chomd +x /usr/bin/gox
+#	go install github.com/mitchellh/gox@9f712387e2d2c810d99040228f89ae5bb5dd21e5
 
 $(SPLITIC):
 	go install gitlab.com/ajwalker/splitic@latest

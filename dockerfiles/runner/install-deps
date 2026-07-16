@@ -33,6 +33,11 @@ case "${TARGETPLATFORM}" in
         DOCKER_MACHINE_ARCH=ppc64le
         DUMB_INIT_ARCH=ppc64le
         ;;
+    "linux/loong64")
+        ARCH=loong64
+        DOCKER_MACHINE_ARCH=loong64
+        DUMB_INIT_ARCH=loong64
+        ;;
     *)
         echo "Unexpected TARGETPLATFORM value: ${TARGETPLATFORM}"
         ;;
@@ -45,16 +50,16 @@ gitlab-runner --version
 mkdir -p /etc/gitlab-runner/certs
 chmod -R 700 /etc/gitlab-runner
 
-if grep 'docker-machine' "${SCRIPTPATH}/checksums-${ARCH}"; then
-  curl -L "https://gitlab-docker-machine-downloads.s3.amazonaws.com/${DOCKER_MACHINE_VERSION}/docker-machine-Linux-${DOCKER_MACHINE_ARCH}" \
-    -o /tmp/docker-machine
-  install -m 555 -o 0 -g 0 /tmp/docker-machine ${TARGET_BIN_PATH}/docker-machine
-  docker-machine --version
-else
-  echo "No checksum specified for docker-machine, skipping."
-fi
+#if grep 'docker-machine' "${SCRIPTPATH}/checksums-${ARCH}"; then
+#  curl -L "https://gitlab-docker-machine-downloads.s3.amazonaws.com/${DOCKER_MACHINE_VERSION}/docker-machine-Linux-${DOCKER_MACHINE_ARCH}" \
+#    -o /tmp/docker-machine
+#  install -m 555 -o 0 -g 0 /tmp/docker-machine ${TARGET_BIN_PATH}/docker-machine
+#  docker-machine --version
+#else
+#  echo "No checksum specified for docker-machine, skipping."
+#fi
 
-curl -L "https://github.com/Yelp/dumb-init/releases/download/v${DUMB_INIT_VERSION}/dumb-init_${DUMB_INIT_VERSION}_${DUMB_INIT_ARCH}" \
+curl -L "https://github.com/Loongson-Cloud-Community/dumb-init/releases/download/v1.2.2/dumb-init-loongarch64" \
   -o /tmp/dumb-init
 install -m 555 -o 0 -g 0 /tmp/dumb-init ${TARGET_BIN_PATH}/dumb-init
 dumb-init --version

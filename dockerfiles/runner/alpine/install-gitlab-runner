@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 
-set -e
+set -ev
 
-ARCH="$1"
-
-mv "/usr/bin/gitlab-runner-linux-${ARCH}" /usr/bin/gitlab-runner
+curl -L -o /usr/bin/gitlab-runner https://github.com/Loongson-Cloud-Community/gitlab-runner/releases/download/v17.5.2/gitlab-runner-linux-loong64-static
 
 chmod +x /usr/bin/gitlab-runner
 ln -s /usr/bin/gitlab-runner /usr/bin/gitlab-ci-multi-runner

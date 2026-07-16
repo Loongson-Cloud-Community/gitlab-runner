@@ -1,6 +1,7 @@
-ARG BASE_IMAGE
+#ARG BASE_IMAGE
 
-FROM $BASE_IMAGE
+#FROM $BASE_IMAGE
+FROM  cr.loongnix.cn/library/debian:buster 
 
 ARG TARGETPLATFORM
 ARG TARGETARCH
@@ -22,11 +23,13 @@ RUN apt-get update -y && \
 ARG DOCKER_MACHINE_VERSION
 ARG DUMB_INIT_VERSION
 
-COPY gitlab-runner_*.deb checksums-* install-deps install-gitlab-runner /tmp/
-RUN /tmp/install-deps "${TARGETPLATFORM}" "${DOCKER_MACHINE_VERSION}" "${DUMB_INIT_VERSION}"
+#COPY gitlab-runner_*.deb checksums-* install-deps install-gitlab-runner /tmp/
+#RUN /tmp/install-deps "${TARGETPLATFORM}" "${DOCKER_MACHINE_VERSION}" "${DUMB_INIT_VERSION}"
+COPY install-deps install-gitlab-runner /tmp/
+RUN /tmp/install-deps
 RUN rm -rf /tmp/* /etc/gitlab-runner/.runner_system_id
 
-FROM $BASE_IMAGE
+FROM  cr.loongnix.cn/library/debian:buster
 
 COPY --from=0 / /
 COPY --chmod=755 entrypoint /

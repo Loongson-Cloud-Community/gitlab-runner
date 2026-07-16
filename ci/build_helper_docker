@@ -99,6 +99,7 @@ trap cleanup_docker_context_trap ERR SIGINT SIGTERM
 setup_docker_context
 
 # shellcheck disable=SC2154
+set -x
 _docker_buildx build \
         --platform "${platform}" \
         --no-cache \

@@ -50,8 +50,8 @@ runner-bin-host: OS := $(shell uname -s | tr '[:upper:]' '[:lower:]')
 runner-bin-host: ARCH := $(shell uname -m | sed $(ARCH_REPLACE))
 runner-bin-host:
 	# Building $(NAME) in version $(VERSION) for host platform
-	$(MAKE) runner-bin BUILD_PLATFORMS="-osarch=$(OS)/$(ARCH)"
-	cp -f "out/binaries/$(NAME)-$(OS)-$(ARCH)" out/binaries/gitlab-runner
+	$(MAKE) runner-bin BUILD_PLATFORMS="-osarch=linux/loong64"
+	cp -f "out/binaries/$(NAME)-$(OS)-loong64" out/binaries/gitlab-runner
 
 runner-bin-linux: OS := 'linux'
 runner-bin-linux:

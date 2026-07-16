@@ -1,10 +1,7 @@
-ARG BASE_IMAGE
+#ARG BASE_IMAGE
 
-FROM $BASE_IMAGE
-
-ARG TARGETPLATFORM
-ARG TARGETARCH
-ARG ARCH=${TARGETARCH}
+#FROM $BASE_IMAGE
+FROM cr.loongnix.cn/library/alpine:3.11
 
 RUN adduser -D -S -h /home/gitlab-runner gitlab-runner
 
@@ -17,20 +14,22 @@ RUN apk add --no-cache \
     openssh-client \
     curl
 
-ARG DOCKER_MACHINE_VERSION
-ARG DUMB_INIT_VERSION
-
-COPY gitlab-runner-linux-* /usr/bin/
-COPY checksums-* install-deps install-gitlab-runner /tmp/
+#COPY gitlab-runner-linux-* /usr/bin/
+#COPY checksums-* install-deps install-gitlab-runner /tmp/
+COPY install-deps install-gitlab-runner /tmp/
 
 # Install GNU wget for "-nv" flag support
 # hadolint ignore=DL3018
-RUN apk add --no-cache --virtual .fetch-deps wget && \
-    /tmp/install-deps "${TARGETPLATFORM}" "${DOCKER_MACHINE_VERSION}" "${DUMB_INIT_VERSION}" && \
+#RUN apk add --no-cache --virtual .fetch-deps wget && \
+#    /tmp/install-deps "${TARGETPLATFORM}" "${DOCKER_MACHINE_VERSION}" "${DUMB_INIT_VERSION}" && \
+#    apk del .fetch-deps
+RUN apk add --no-cache --virtual .fetch-deps wget curl && \
+    /tmp/install-deps && \
     apk del .fetch-deps
+
 RUN rm -rf /tmp/* /etc/gitlab-runner/.runner_system_id
 
-FROM $BASE_IMAGE
+FROM cr.loongnix.cn/library/alpine:3.11
 
 COPY --from=0 / /
 COPY --chmod=755 entrypoint /
