@@ -12,6 +12,8 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/magefiles/env"
 )
 
+const helperImageOverrideEntrypoint = `["/usr/bin/dumb-init", "/entrypoint"]`
+
 var helperImageName = env.NewDefault("HELPER_IMAGE_NAME", "gitlab-runner-helper")
 
 var platformMap = map[string]string{
@@ -25,7 +27,6 @@ var platformMap = map[string]string{
 
 var flavorsSupportingPWSH = []string{
 	"alpine",
-	"alpine3.15",
 	"alpine3.16",
 	"alpine3.17",
 	"alpine3.18",
@@ -163,7 +164,7 @@ func AssembleReleaseHelper(flavor, prefix string) build.TargetBlueprint[build.Co
 		builds.data = append(builds.data, helperBuild{
 			archive:  fmt.Sprintf("out/helper-images/prebuilt-%s-x86_64-pwsh.tar.xz", flavor),
 			platform: platformMap["x86_64"],
-			tags:     newHelperTagsList(prefix, "-pwsh", "arch", imageName, registryImage, build.IsLatest()),
+			tags:     newHelperTagsList(prefix, "-pwsh", "x86_64", imageName, registryImage, build.IsLatest()),
 		})
 	}
 
@@ -205,7 +206,7 @@ func releaseImageTags(builder *docker.Builder, build helperBuild, publish bool) 
 	versionTag := build.tags.versionTag()
 	latestTag, isLatest := build.tags.latestTag()
 
-	if err := builder.Import(build.archive, baseTag, build.platform); err != nil {
+	if err := builder.Import(build.archive, baseTag, build.platform, helperImageOverrideEntrypoint); err != nil {
 		return err
 	}
 

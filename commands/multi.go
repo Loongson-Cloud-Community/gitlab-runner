@@ -24,6 +24,7 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/certificate"
+	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
 	prometheus_helper "gitlab.com/gitlab-org/gitlab-runner/helpers/prometheus"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/sentry"
 	service_helpers "gitlab.com/gitlab-org/gitlab-runner/helpers/service"
@@ -95,6 +96,8 @@ type RunCommand struct {
 	// mutual exclusion.
 	sentryLogHookMutex sync.Mutex
 	sentryLogHook      sentry.LogHook
+
+	networkMutex sync.Mutex
 
 	prometheusLogHook prometheus_helper.LogHook
 
@@ -169,7 +172,7 @@ func (mr *RunCommand) Start(_ service.Service) error {
 
 	userModeWarning(false)
 
-	if len(mr.WorkingDirectory) > 0 {
+	if mr.WorkingDirectory != "" {
 		err := os.Chdir(mr.WorkingDirectory)
 		if err != nil {
 			return err
@@ -298,6 +301,16 @@ func (mr *RunCommand) resetOneRunnerToken() bool {
 
 	select {
 	case runner := <-runnerResetCh:
+		// When the FF is enabled, the token is not reset, however, a message is logged to warn the user
+		// that his token is about to expire
+		if runner.IsFeatureFlagOn(featureflags.DisableAutomaticTokenRotation) {
+			mr.log().Warningln(fmt.Printf(
+				"Automatic token rotation is disabled for runner: %s-%s. Your token is about to expire",
+				runner.ShortDescription(),
+				runner.GetSystemID(),
+			))
+			return false
+		}
 		if common.ResetToken(mr.network, &runner.RunnerCredentials, runner.GetSystemID(), "") {
 			err := mr.saveConfig()
 			if err != nil {
@@ -356,6 +369,12 @@ func (mr *RunCommand) reloadConfig() error {
 	mr.sentryLogHook = slh
 	mr.sentryLogHookMutex.Unlock()
 
+	if config.ConnectionMaxAge != nil && mr.network != nil {
+		mr.networkMutex.Lock()
+		mr.network.SetConnectionMaxAge(*config.ConnectionMaxAge)
+		mr.networkMutex.Unlock()
+	}
+
 	mr.configReloaded <- 1
 
 	return nil
@@ -365,8 +384,13 @@ func (mr *RunCommand) updateLoggingConfiguration() error {
 	reloadNeeded := false
 
 	config := mr.getConfig()
-	if config.LogLevel != nil && !log.Configuration().IsLevelSetWithCli() {
-		err := log.Configuration().SetLevel(*config.LogLevel)
+
+	level := "info"
+	if config.LogLevel != nil {
+		level = *config.LogLevel
+	}
+	if !log.Configuration().IsLevelSetWithCli() {
+		err := log.Configuration().SetLevel(level)
 		if err != nil {
 			return err
 		}
@@ -374,8 +398,12 @@ func (mr *RunCommand) updateLoggingConfiguration() error {
 		reloadNeeded = true
 	}
 
-	if config.LogFormat != nil && !log.Configuration().IsFormatSetWithCli() {
-		err := log.Configuration().SetFormat(*config.LogFormat)
+	format := log.FormatRunner
+	if config.LogFormat != nil {
+		format = *config.LogFormat
+	}
+	if !log.Configuration().IsFormatSetWithCli() {
+		err := log.Configuration().SetFormat(format)
 		if err != nil {
 			return err
 		}
@@ -804,9 +832,10 @@ func (mr *RunCommand) processBuildOnRunner(
 	mr.buildsHelper.addBuild(build)
 
 	fields := logrus.Fields{
-		"job":      build.ID,
-		"project":  build.JobInfo.ProjectID,
-		"repo_url": build.RepoCleanURL(),
+		"job":                   build.ID,
+		"project":               build.JobInfo.ProjectID,
+		"repo_url":              build.RepoCleanURL(),
+		"time_in_queue_seconds": build.JobInfo.TimeInQueueSeconds,
 	}
 
 	mr.log().WithFields(fields).Infoln("Added job to processing list")
@@ -827,9 +856,22 @@ func (mr *RunCommand) processBuildOnRunner(
 func (mr *RunCommand) traceOutcome(trace common.JobTrace, err error) {
 	if err != nil {
 		fmt.Fprintln(trace, err.Error())
-		trace.Fail(err, common.JobFailureData{Reason: common.RunnerSystemFailure})
-	} else {
-		trace.Success()
+
+		logTerminationError(
+			mr.log(),
+			"Fail",
+			trace.Fail(err, common.JobFailureData{Reason: common.RunnerSystemFailure}),
+		)
+
+		return
+	}
+
+	logTerminationError(mr.log(), "Success", trace.Success())
+}
+
+func logTerminationError(logger logrus.FieldLogger, name string, err error) {
+	if err != nil {
+		logger.WithError(err).Errorf("Job trace termination %q failed", name)
 	}
 }
 
@@ -901,13 +943,16 @@ func (mr *RunCommand) requestJob(
 		return nil, nil, err
 	}
 
-	if jobData.UnsupportedOptions() != nil {
-		_, _ = trace.Write([]byte(jobData.UnsupportedOptions().Error() + "\n"))
-		trace.Fail(jobData.UnsupportedOptions(), common.JobFailureData{
+	if err := errors.Join(jobData.UnsupportedOptions(), jobData.StepsShim()); err != nil {
+		_, _ = trace.Write([]byte(err.Error() + "\n"))
+
+		err = trace.Fail(err, common.JobFailureData{
 			Reason:   common.RunnerSystemFailure,
 			ExitCode: common.ExitCodeUnsupportedOptions,
 		})
-		return nil, nil, jobData.UnsupportedOptions()
+		logTerminationError(mr.log(), "Fail", err)
+
+		return nil, nil, err
 	}
 
 	trace.SetFailuresCollector(mr.failuresCollector)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"gitlab.com/gitlab-org/fleeting/fleeting"
+	"gitlab.com/gitlab-org/fleeting/fleeting-artifact/pkg/installer"
 	"gitlab.com/gitlab-org/fleeting/fleeting/connector"
 	flprometheus "gitlab.com/gitlab-org/fleeting/fleeting/metrics/prometheus"
 	fleetingprovider "gitlab.com/gitlab-org/fleeting/fleeting/provider"
@@ -20,8 +22,10 @@ import (
 	"gitlab.com/gitlab-org/fleeting/nesting/hypervisor"
 	"gitlab.com/gitlab-org/fleeting/taskscaler"
 	tsprometheus "gitlab.com/gitlab-org/fleeting/taskscaler/metrics/prometheus"
+	"gitlab.com/gitlab-org/fleeting/taskscaler/storage"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
+	"gitlab.com/gitlab-org/gitlab-runner/executors/internal/autoscaler/logger"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers"
 )
 
@@ -44,14 +48,14 @@ type provider struct {
 
 	// Testing hooks
 	taskscalerNew     func(context.Context, fleetingprovider.InstanceGroup, ...taskscaler.Option) (taskscaler.Taskscaler, error)
-	fleetingRunPlugin func(string, []byte) (fleetingPlugin, error)
+	fleetingRunPlugin func(string, []byte, ...fleeting.PluginOption) (fleetingPlugin, error)
 	generateUniqueID  func() (string, error)
 }
 
 type scaler struct {
-	internal taskscaler.Taskscaler
-	shutdown func(context.Context)
-	cancel   func()
+	internal       taskscaler.Taskscaler
+	shutdown       func(context.Context)
+	configLoadedAt time.Time
 }
 
 type Config struct {
@@ -74,8 +78,13 @@ func New(ep common.ExecutorProvider, cfg Config) common.ExecutorProvider {
 		cfg:              cfg,
 		scalers:          make(map[string]scaler),
 		taskscalerNew:    taskscaler.New,
-		fleetingRunPlugin: func(name string, config []byte) (fleetingPlugin, error) {
-			return fleeting.RunPlugin(name, config)
+		fleetingRunPlugin: func(name string, config []byte, opts ...fleeting.PluginOption) (fleetingPlugin, error) {
+			pluginPath, err := installer.LookPath(name, "")
+			if err != nil {
+				return nil, fmt.Errorf("loading fleeting plugin: %w", err)
+			}
+
+			return fleeting.RunPlugin(pluginPath, config, opts...)
 		},
 		generateUniqueID: func() (string, error) {
 			return helpers.GenerateRandomUUID(8)
@@ -103,7 +112,7 @@ func (p *provider) Shutdown(ctx context.Context) {
 	wg.Wait()
 }
 
-//nolint:funlen
+//nolint:gocognit
 func (p *provider) init(config *common.RunnerConfig) (taskscaler.Taskscaler, bool, error) {
 	if config.Autoscaler == nil {
 		return nil, false, fmt.Errorf("executor requires autoscaler config")
@@ -114,7 +123,10 @@ func (p *provider) init(config *common.RunnerConfig) (taskscaler.Taskscaler, boo
 
 	s, ok := p.scalers[config.GetToken()]
 	if ok {
-		return s.internal, false, nil
+		// detect if the config has been reloaded
+		refresh := s.configLoadedAt != config.ConfigLoadedAt
+		s.configLoadedAt = config.ConfigLoadedAt
+		return s.internal, refresh, nil
 	}
 
 	pluginCfg, err := config.Autoscaler.PluginConfig.JSON()
@@ -122,7 +134,22 @@ func (p *provider) init(config *common.RunnerConfig) (taskscaler.Taskscaler, boo
 		return nil, false, fmt.Errorf("marshaling plugin config: %w", err)
 	}
 
-	runner, err := p.fleetingRunPlugin(config.Autoscaler.Plugin, pluginCfg)
+	logger := logger.New(config.RunnerCredentials.Log())
+
+	var store storage.Storage
+	if config.Autoscaler.StateStorage.Enabled {
+		dir := config.Autoscaler.StateStorage.Dir
+		if dir == "" {
+			dir = filepath.Join(config.ConfigDir, ".taskscaler")
+		}
+
+		store, err = storage.NewFileStorage(filepath.Join(dir, helpers.ShortenToken(config.Token)))
+		if err != nil {
+			return nil, false, fmt.Errorf("creating state storage: %w", err)
+		}
+	}
+
+	runner, err := p.fleetingRunPlugin(config.Autoscaler.Plugin, pluginCfg, fleeting.WithPluginLogger(logger.Named("fleeting-plugin")))
 	if err != nil {
 		return nil, false, fmt.Errorf("running autoscaler plugin: %w", err)
 	}
@@ -181,6 +208,20 @@ func (p *provider) init(config *common.RunnerConfig) (taskscaler.Taskscaler, boo
 		taskscaler.WithInstanceUpFunc(instanceReadyUp(shutdownCtx, config)),
 		taskscaler.WithUpdateInterval(time.Minute),
 		taskscaler.WithUpdateIntervalWhenExpecting(time.Second),
+		taskscaler.WithLogger(logger.Named("taskscaler")),
+		taskscaler.WithScaleThrottle(config.Autoscaler.ScaleThrottle.Limit, config.Autoscaler.ScaleThrottle.Burst),
+	}
+
+	if store != nil {
+		options = append(options, taskscaler.WithStorage(store))
+	}
+
+	if config.Autoscaler.UpdateInterval > 0 {
+		options = append(options, taskscaler.WithUpdateInterval(config.Autoscaler.UpdateInterval))
+	}
+
+	if config.Autoscaler.UpdateIntervalWhenExpecting > 0 {
+		options = append(options, taskscaler.WithUpdateIntervalWhenExpecting(config.Autoscaler.UpdateIntervalWhenExpecting))
 	}
 
 	if config.Autoscaler.DeleteInstancesOnShutdown {
@@ -205,6 +246,7 @@ func (p *provider) init(config *common.RunnerConfig) (taskscaler.Taskscaler, boo
 			ts.Shutdown(ctx)
 			runner.Kill()
 		},
+		configLoadedAt: config.ConfigLoadedAt,
 	}
 
 	p.scalers[config.GetToken()] = s
@@ -214,12 +256,13 @@ func (p *provider) init(config *common.RunnerConfig) (taskscaler.Taskscaler, boo
 
 //nolint:gocognit
 func (p *provider) Acquire(config *common.RunnerConfig) (common.ExecutorData, error) {
-	scaler, fresh, err := p.init(config)
+	scaler, refresh, err := p.init(config)
 	if err != nil {
 		return nil, fmt.Errorf("initializing taskscaler: %w", err)
 	}
 
-	if fresh /* || todo: detect config updates - based on last modified timestamp? */ {
+	// reconfigure policy if the config has been reloaded
+	if refresh {
 		var schedules []taskscaler.Schedule
 		for _, schedule := range config.Autoscaler.Policy {
 			schedules = append(schedules, taskscaler.Schedule{
@@ -323,56 +366,89 @@ func (p *provider) Collect(ch chan<- prometheus.Metric) {
 
 //nolint:gocognit
 func instanceReadyUp(ctx context.Context, config *common.RunnerConfig) taskscaler.UpFunc {
-	return func(id string, info fleetingprovider.ConnectInfo, cause fleeting.Cause) (keys []string, used int, err error) {
+	return func(ts taskscaler.Taskscaler, instance taskscaler.UpFuncInstance) error {
+		if len(instance.Acquisitions) > 0 {
+			// We currently have no way to resume acquisitions, so for now we remove them
+			for _, key := range instance.Acquisitions {
+				ts.Release(key)
+			}
+
+			if !config.Autoscaler.StateStorage.KeepInstanceWithAcquisitions {
+				return fmt.Errorf("pre-existing instance has acquisition so removing for safety")
+			}
+		}
+
+		// If the instance pre-existed, and VMIsolation and the instance wasn't
+		// restored from saved state, then we cannot trust the instance.
+		if instance.Cause == fleeting.CausePreexisted &&
+			!instance.Restored && !config.Autoscaler.VMIsolation.Enabled {
+			return fmt.Errorf("no data on pre-existing instance so removing for safety")
+		}
+
 		useExternalAddr := true
 		if config.Autoscaler != nil {
 			useExternalAddr = config.Autoscaler.ConnectorConfig.UseExternalAddr
 		}
 
-		// If VMIsolation is disabled, we cannot trust an existing instance that we have no data of,
-		// because we don't know how many times it's been used/its internal state. etc.
-		//
-		// If VMIsolation is enabled, we can trust the instance and re-use it.
-		if !config.Autoscaler.VMIsolation.Enabled {
-			if cause == fleeting.CausePreexisted {
-				return nil, 0, fmt.Errorf("no data on pre-existing instance so removing for safety")
+		// run instance ready command on instance
+		if config.Autoscaler.InstanceReadyCommand != "" {
+			err := connector.Run(ctx, instance.Info, connector.ConnectorOptions{
+				RunOptions: connector.RunOptions{
+					Command: config.Autoscaler.InstanceReadyCommand,
+				},
+				DialOptions: connector.DialOptions{
+					UseExternalAddr: useExternalAddr,
+				},
+			})
+
+			if err != nil {
+				return fmt.Errorf("ready command: %w", err)
 			}
-			return nil, 0, nil
 		}
 
-		// dial host
-		dialer, err := connector.Dial(ctx, info, connector.DialOptions{
-			UseExternalAddr: useExternalAddr,
-		})
-		if err != nil {
-			return nil, 0, fmt.Errorf("dialing host: %w", err)
-		}
-		defer dialer.Close()
-
-		conn, err := api.NewClientConn(config.Autoscaler.VMIsolation.NestingHost, func(ctx context.Context, network, address string) (net.Conn, error) {
-			return dialer.Dial(network, address)
-		})
-		if err != nil {
-			return nil, 0, fmt.Errorf("dialing nesting daemon: %w", err)
+		if !config.Autoscaler.VMIsolation.Enabled {
+			return nil
 		}
 
-		nc := api.New(conn)
-		defer nc.Close()
-
-		var vms []hypervisor.VirtualMachine
-		err = withInit(ctx, config, nc, func() error {
-			vms, err = nc.List(ctx)
-			return err
-		})
-		if err != nil {
-			return nil, 0, fmt.Errorf("listing existing vms: %w", err)
-		}
-
-		keys = make([]string, len(vms))
-		for i, vm := range vms {
-			keys[i] = vm.GetId()
-		}
-
-		return keys, 0, nil
+		return readyNestingHost(ctx, config, instance, useExternalAddr)
 	}
+}
+
+func readyNestingHost(ctx context.Context, config *common.RunnerConfig, instance taskscaler.UpFuncInstance, useExternalAddr bool) error {
+	// dial host
+	dialer, err := connector.Dial(ctx, instance.Info, connector.DialOptions{
+		UseExternalAddr: useExternalAddr,
+	})
+	if err != nil {
+		return fmt.Errorf("dialing host: %w", err)
+	}
+	defer dialer.Close()
+
+	conn, err := api.NewClientConn(config.Autoscaler.VMIsolation.NestingHost, func(ctx context.Context, network, address string) (net.Conn, error) {
+		return dialer.Dial(network, address)
+	})
+	if err != nil {
+		return fmt.Errorf("dialing nesting daemon: %w", err)
+	}
+
+	nc := api.New(conn)
+	defer nc.Close()
+
+	var vms []hypervisor.VirtualMachine
+	err = withInit(ctx, config, nc, func() error {
+		vms, err = nc.List(ctx)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("listing existing vms: %w", err)
+	}
+
+	// we can't yet reattach to existing VMs, so we attempt to delete for now
+	// if we can't delete for some reason, these VMs can be stomped by new
+	// jobs anyway.
+	for _, vm := range vms {
+		_ = nc.Delete(ctx, vm.GetId())
+	}
+
+	return nil
 }

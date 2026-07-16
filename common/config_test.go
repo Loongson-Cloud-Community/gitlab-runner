@@ -3,7 +3,9 @@
 package common
 
 import (
+	"flag"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/process"
+	clihelpers "gitlab.com/gitlab-org/golang-cli-helpers"
 )
 
 func TestCacheS3Config_AuthType(t *testing.T) {
@@ -148,6 +151,157 @@ func TestCacheS3Config_AuthType(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, tt.s3.AuthType(), tt.authType)
+		})
+	}
+}
+
+func TestCacheS3Config_DualStack(t *testing.T) {
+	useDualStack := true
+	disableDualStack := false
+
+	tests := map[string]struct {
+		s3       CacheS3Config
+		expected bool
+	}{
+		"Dual Stack omitted": {
+			s3:       CacheS3Config{},
+			expected: true,
+		},
+		"Dual Stack set to true": {
+			s3:       CacheS3Config{DualStack: &useDualStack},
+			expected: true,
+		},
+		"Dual Stack set to false": {
+			s3:       CacheS3Config{DualStack: &disableDualStack},
+			expected: false,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, tt.s3.DualStackEnabled())
+		})
+	}
+}
+
+func TestCacheS3Config_Encryption(t *testing.T) {
+	testARN := "aws:arn:::1234"
+
+	tests := map[string]struct {
+		s3                     CacheS3Config
+		expectedEncryptionType S3EncryptionType
+		expectedKeyID          string
+	}{
+		"no encryption": {
+			s3:                     CacheS3Config{},
+			expectedEncryptionType: S3EncryptionTypeNone,
+		},
+		"S3 encryption": {
+			s3:                     CacheS3Config{ServerSideEncryption: "S3"},
+			expectedEncryptionType: S3EncryptionTypeAes256,
+		},
+		"unknown encryption": {
+			s3:                     CacheS3Config{ServerSideEncryption: "BLAH"},
+			expectedEncryptionType: S3EncryptionTypeNone,
+		},
+		"AES256 encryption": {
+			s3:                     CacheS3Config{ServerSideEncryption: "aes256"},
+			expectedEncryptionType: S3EncryptionTypeAes256,
+		},
+		"KMS encryption": {
+			s3:                     CacheS3Config{ServerSideEncryption: "kms", ServerSideEncryptionKeyID: testARN},
+			expectedEncryptionType: S3EncryptionTypeKms,
+			expectedKeyID:          testARN,
+		},
+		"AWS:KMS encryption": {
+			s3:                     CacheS3Config{ServerSideEncryption: "aws:kms", ServerSideEncryptionKeyID: testARN},
+			expectedEncryptionType: S3EncryptionTypeKms,
+			expectedKeyID:          testARN,
+		},
+		"DSSE-KMS encryption": {
+			s3:                     CacheS3Config{ServerSideEncryption: "DSSE-KMS", ServerSideEncryptionKeyID: testARN},
+			expectedEncryptionType: S3EncryptionTypeDsseKms,
+			expectedKeyID:          testARN,
+		},
+		"aws:kms:dsse encryption": {
+			s3:                     CacheS3Config{ServerSideEncryption: "aws:kms:dsse", ServerSideEncryptionKeyID: testARN},
+			expectedEncryptionType: S3EncryptionTypeDsseKms,
+			expectedKeyID:          testARN,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tt.expectedEncryptionType, tt.s3.EncryptionType())
+			assert.Equal(t, tt.expectedKeyID, tt.s3.ServerSideEncryptionKeyID)
+		})
+	}
+}
+
+func TestCacheS3Config_Endpoint(t *testing.T) {
+	disabled := false
+
+	tests := map[string]struct {
+		s3                CacheS3Config
+		expected          string
+		expectedPathStyle bool
+	}{
+		"no server address": {
+			s3:                CacheS3Config{},
+			expected:          "",
+			expectedPathStyle: false,
+		},
+		"bad hostname": {
+			s3:                CacheS3Config{ServerAddress: "local\x00host:8080"},
+			expected:          "",
+			expectedPathStyle: false,
+		},
+		"HTTPS server address": {
+			s3:                CacheS3Config{ServerAddress: "minio.example.com:8080"},
+			expected:          "https://minio.example.com:8080",
+			expectedPathStyle: true,
+		},
+		"HTTP server address": {
+			s3:                CacheS3Config{ServerAddress: "minio.example.com:8080", Insecure: true},
+			expected:          "http://minio.example.com:8080",
+			expectedPathStyle: true,
+		},
+		"AWS us-east-2 endpoint": {
+			s3:                CacheS3Config{ServerAddress: "s3.us-east-2.amazonaws.com"},
+			expected:          "https://s3.us-east-2.amazonaws.com",
+			expectedPathStyle: false,
+		},
+		"AWS us-east-2 endpoint with bucket": {
+			s3:                CacheS3Config{ServerAddress: "my-bucket.s3.us-east-2.amazonaws.com", BucketName: "my-bucket", BucketLocation: "us-east-2"},
+			expected:          "https://my-bucket.s3.us-east-2.amazonaws.com",
+			expectedPathStyle: true,
+		},
+		"AWS FIPS endpoint": {
+			s3:                CacheS3Config{ServerAddress: "s3-fips.us-west-1.amazonaws.com"},
+			expected:          "https://s3-fips.us-west-1.amazonaws.com",
+			expectedPathStyle: false,
+		},
+		"Google endpoint": {
+			s3:                CacheS3Config{ServerAddress: "storage.googleapis.com"},
+			expected:          "https://storage.googleapis.com",
+			expectedPathStyle: false,
+		},
+		"Custom HTTPS server with path style disabled": {
+			s3:                CacheS3Config{ServerAddress: "minio.example.com:8080", PathStyle: &disabled},
+			expected:          "https://minio.example.com:8080",
+			expectedPathStyle: false,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tt.expectedPathStyle, tt.s3.PathStyleEnabled())
+			if tt.expected != "" {
+				assert.Equal(t, tt.expected, tt.s3.GetEndpoint())
+				assert.Equal(t, tt.expected, tt.s3.GetEndpointURL().String())
+			} else {
+				assert.Nil(t, tt.s3.GetEndpointURL())
+			}
 		})
 	}
 }
@@ -2046,32 +2200,16 @@ func TestKubernetesTerminationPeriod(t *testing.T) {
 	}{
 		"all default values": {
 			cfg:                                      KubernetesConfig{},
-			expectedPodTerminationGracePeriodSeconds: Int64Ptr(0),
+			expectedPodTerminationGracePeriodSeconds: nil,
 			expectedCleanupGracePeriodSeconds:        nil,
-		},
-		"only TerminationGracePeriodSeconds is specified": {
-			cfg: KubernetesConfig{
-				TerminationGracePeriodSeconds: Int64Ptr(10),
-			},
-			expectedPodTerminationGracePeriodSeconds: Int64Ptr(10),
-			expectedCleanupGracePeriodSeconds:        Int64Ptr(10),
 		},
 		"all specified": {
 			cfg: KubernetesConfig{
-				TerminationGracePeriodSeconds:    Int64Ptr(10),
-				CleanupGracePeriodSeconds:        Int64Ptr(5),
 				PodTerminationGracePeriodSeconds: Int64Ptr(3),
+				CleanupGracePeriodSeconds:        Int64Ptr(5),
 			},
-			expectedPodTerminationGracePeriodSeconds: Int64Ptr(10),
-			expectedCleanupGracePeriodSeconds:        Int64Ptr(10),
-		},
-		"only CleanupGracePeriodSeconds and PodTerminationGracePeriodSeconds specified": {
-			cfg: KubernetesConfig{
-				CleanupGracePeriodSeconds:        Int64Ptr(8),
-				PodTerminationGracePeriodSeconds: Int64Ptr(10),
-			},
-			expectedCleanupGracePeriodSeconds:        Int64Ptr(8),
-			expectedPodTerminationGracePeriodSeconds: Int64Ptr(10),
+			expectedPodTerminationGracePeriodSeconds: Int64Ptr(3),
+			expectedCleanupGracePeriodSeconds:        Int64Ptr(5),
 		},
 	}
 
@@ -2080,12 +2218,12 @@ func TestKubernetesTerminationPeriod(t *testing.T) {
 			assert.EqualValues(
 				t,
 				tt.expectedPodTerminationGracePeriodSeconds,
-				tt.cfg.GetPodTerminationGracePeriodSeconds(),
+				tt.cfg.PodTerminationGracePeriodSeconds,
 			)
 			assert.EqualValues(
 				t,
 				tt.expectedCleanupGracePeriodSeconds,
-				tt.cfg.GetCleanupGracePeriodSeconds(),
+				tt.cfg.CleanupGracePeriodSeconds,
 			)
 		})
 	}
@@ -2210,6 +2348,133 @@ func TestConfig_GetCleanupResourcesTimeout(t *testing.T) {
 				return
 			}
 			assert.Equal(t, tt.expected.Seconds(), cfg.Runners[0].Kubernetes.GetCleanupResourcesTimeout().Seconds())
+		})
+	}
+}
+
+func Test_Docker_UserIsAllowed(t *testing.T) {
+	tests := map[string]struct {
+		user, runnerUser string
+		allowedUsers     []string
+		want             bool
+	}{
+		"no allowed users, neither specified":     {want: true},
+		"no allowed users, runner user specified": {runnerUser: "baba", want: true},
+		"no allowed users, job user specified":    {user: "baba", want: true},
+		"no allowed users, both specified":        {runnerUser: "baba", user: "yaga", want: false},
+
+		"allowed users, neither specified":     {allowedUsers: []string{"baba"}, want: true},
+		"allowed users, runner user specified": {allowedUsers: []string{"baba"}, runnerUser: "yaga", want: true},
+		"allowed users, job user specified":    {allowedUsers: []string{"baba"}, runnerUser: "yaga", user: "baba", want: true},
+		"allowed users, both specified":        {allowedUsers: []string{"baba"}, runnerUser: "yaga", user: "yaga", want: false},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			cfg := DockerConfig{
+				User:         tt.runnerUser,
+				AllowedUsers: tt.allowedUsers,
+			}
+
+			assert.Equal(t, tt.want, cfg.IsUserAllowed(tt.user))
+		})
+	}
+}
+
+func TestLoadConfig(t *testing.T) {
+	tests := map[string]struct {
+		config         string
+		validateConfig func(t *testing.T, config *Config)
+		expectedErr    string
+	}{
+		"parse defaults": {
+			config: ``,
+			validateConfig: func(t *testing.T, config *Config) {
+				require.Equal(t, 0, len(config.Runners))
+				require.Equal(t, 15*time.Minute, *config.ConnectionMaxAge)
+			},
+		},
+		"connection max age set": {
+			config: `connection_max_age = "1s"`,
+			validateConfig: func(t *testing.T, config *Config) {
+				require.Equal(t, 0, len(config.Runners))
+				require.Equal(t, 1*time.Second, *config.ConnectionMaxAge)
+			},
+		},
+	}
+
+	for tn, tt := range tests {
+		t.Run(tn, func(t *testing.T) {
+			tempFile, err := os.CreateTemp(t.TempDir(), "test_config")
+			require.NoError(t, err)
+			defer tempFile.Close()
+
+			_, err = tempFile.WriteString(tt.config)
+			require.NoError(t, err)
+
+			cfg := NewConfig()
+			err = cfg.LoadConfig(tempFile.Name())
+			require.NoError(t, err)
+
+			if tt.validateConfig != nil {
+				tt.validateConfig(t, cfg)
+			}
+		})
+	}
+}
+
+func Test_CommandLineFlags(t *testing.T) {
+	tests := map[string]struct {
+		args          []string
+		expectedError bool
+		verifyArgs    func(t *testing.T, config *RunnerConfig)
+	}{
+		"Kubernetes host aliases": {
+			args: []string{
+				"--request-concurrency",
+				"10",
+				"--kubernetes-host_aliases",
+				`[{"ip":"192.168.1.100","hostnames":["myservice.local"]},{"ip":"192.168.1.101","hostnames":["otherservice.local"]}]`,
+			},
+			verifyArgs: func(t *testing.T, config *RunnerConfig) {
+				assert.Equal(t, 10, config.RequestConcurrency)
+				assert.Len(t, config.Kubernetes.HostAliases, 2)
+				assert.Equal(t, "192.168.1.100", config.Kubernetes.HostAliases[0].IP)
+				assert.Len(t, config.Kubernetes.HostAliases[0].Hostnames, 1)
+				assert.Equal(t, "myservice.local", config.Kubernetes.HostAliases[0].Hostnames[0])
+				assert.Len(t, config.Kubernetes.HostAliases[1].Hostnames, 1)
+				assert.Equal(t, "otherservice.local", config.Kubernetes.HostAliases[1].Hostnames[0])
+			},
+		},
+		"Bad Kubernetes host aliases": {
+			args: []string{
+				"--kubernetes-host_aliases",
+				"{ bad",
+			},
+			expectedError: true,
+		},
+	}
+
+	// Loop across tests
+	for tn, tt := range tests {
+		t.Run(tn, func(t *testing.T) {
+			config := &RunnerConfig{}
+			flags := clihelpers.GetFlagsFromStruct(config)
+			flagSet := flag.NewFlagSet("test-flags", flag.ContinueOnError)
+			for _, f := range flags {
+				f.Apply(flagSet)
+			}
+
+			err := flagSet.Parse(tt.args)
+
+			if tt.expectedError {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+				if tt.verifyArgs != nil {
+					tt.verifyArgs(t, config)
+				}
+			}
 		})
 	}
 }

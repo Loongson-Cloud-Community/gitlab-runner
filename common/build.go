@@ -28,33 +28,6 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/session/terminal"
 )
 
-type GitStrategy int
-
-const (
-	GitClone GitStrategy = iota
-	GitFetch
-	GitNone
-)
-
-const (
-	gitCleanFlagsDefault = "-ffdx"
-	gitCleanFlagsNone    = "none"
-)
-
-const (
-	gitFetchFlagsDefault = "--prune --quiet"
-	gitFetchFlagsNone    = "none"
-)
-
-type SubmoduleStrategy int
-
-const (
-	SubmoduleInvalid SubmoduleStrategy = iota
-	SubmoduleNone
-	SubmoduleNormal
-	SubmoduleRecursive
-)
-
 type BuildRuntimeState string
 
 const (
@@ -69,11 +42,20 @@ const (
 
 type BuildStage string
 
+// WithContext is an interface that some Executor's ExecutorData will implement as a
+// mechanism for extending the build context and canceling if the executor cannot
+// complete the job. For example, the Autoscaler Executor will cancel the returned
+// context if the instance backing the job disappears.
+type WithContext interface {
+	WithContext(context.Context) (context.Context, context.CancelFunc)
+}
+
 const (
 	BuildStageResolveSecrets           BuildStage = "resolve_secrets"
 	BuildStagePrepareExecutor          BuildStage = "prepare_executor"
 	BuildStagePrepare                  BuildStage = "prepare_script"
 	BuildStageGetSources               BuildStage = "get_sources"
+	BuildStageClearWorktree            BuildStage = "clear_worktree"
 	BuildStageRestoreCache             BuildStage = "restore_cache"
 	BuildStageDownloadArtifacts        BuildStage = "download_artifacts"
 	BuildStageAfterScript              BuildStage = "after_script"
@@ -102,6 +84,11 @@ var staticBuildStages = []BuildStage{
 	BuildStageCleanup,
 }
 
+var (
+	ErrJobCanceled      = errors.New("canceled")
+	ErrJobScriptTimeout = errors.New("script timeout")
+)
+
 const (
 	ExecutorJobSectionAttempts = "EXECUTOR_JOB_SECTION_ATTEMPTS"
 )
@@ -109,19 +96,6 @@ const (
 // ErrSkipBuildStage is returned when there's nothing to be executed for the
 // build stage.
 var ErrSkipBuildStage = errors.New("skip build stage")
-
-type invalidAttemptError struct {
-	key string
-}
-
-func (i *invalidAttemptError) Error() string {
-	return fmt.Sprintf("number of attempts out of the range [1, 10] for variable: %s", i.key)
-}
-
-func (i *invalidAttemptError) Is(err error) bool {
-	_, ok := err.(*invalidAttemptError)
-	return ok
-}
 
 type Build struct {
 	JobResponse `yaml:",inline"`
@@ -159,11 +133,14 @@ type Build struct {
 
 	allVariables     JobVariables
 	secretsVariables JobVariables
+	buildSettings    *BuildSettings
 
 	createdAt time.Time
 
 	Referees         []referees.Referee
 	ArtifactUploader func(config JobCredentials, reader io.ReadCloser, options ArtifactsOptions) (UploadState, string)
+
+	urlHelper urlHelper
 }
 
 func (b *Build) setCurrentStage(stage BuildStage) {
@@ -196,6 +173,21 @@ func (b *Build) CurrentState() BuildRuntimeState {
 
 func (b *Build) Log() *logrus.Entry {
 	return b.Runner.Log().WithField("job", b.ID).WithField("project", b.JobInfo.ProjectID)
+}
+
+// ProjectUniqueShortName returns a unique name for the current build.
+// It is similar to ProjectUniqueName but removes unnecessary string
+// and adds the current BuildID as an additional composition to the unique string
+func (b *Build) ProjectUniqueShortName() string {
+	projectUniqueName := fmt.Sprintf(
+		"runner-%s-%d-%d-%d",
+		b.Runner.ShortDescription(),
+		b.JobInfo.ProjectID,
+		b.ProjectRunnerID,
+		b.ID,
+	)
+
+	return dns.MakeRFC1123Compatible(projectUniqueName)
 }
 
 func (b *Build) ProjectUniqueName() string {
@@ -237,7 +229,7 @@ func (b *Build) ProjectUniqueDir(sharedDir bool) string {
 	}
 
 	// for shared dirs path is constructed like this:
-	// <some-path>/runner-short-id/concurrent-id/group-name/project-name/
+	// <some-path>/runner-short-id/concurrent-project-id/group-name/project-name/
 	// ex.<some-path>/01234567/0/group/repo/
 	if sharedDir {
 		dir = path.Join(
@@ -246,6 +238,11 @@ func (b *Build) ProjectUniqueDir(sharedDir bool) string {
 			dir,
 		)
 	}
+
+	if b.GetGitStrategy() == GitEmpty {
+		dir += "-empty"
+	}
+
 	return dir
 }
 
@@ -274,22 +271,22 @@ func (b *Build) BuildStages() []BuildStage {
 	return stages
 }
 
-func (b *Build) getCustomBuildDir(rootDir, overrideKey string, customBuildDirEnabled, sharedDir bool) (string, error) {
-	dir := b.GetAllVariables().Get(overrideKey)
+func (b *Build) getCustomBuildDir(rootDir, dir string, customBuildDirEnabled, sharedDir bool) (string, error) {
 	if dir == "" {
 		return path.Join(rootDir, b.ProjectUniqueDir(sharedDir)), nil
 	}
 
 	if !customBuildDirEnabled {
-		return "", MakeBuildError("setting %s is not allowed, enable `custom_build_dir` feature", overrideKey)
+		return "", MakeBuildError("setting GIT_CLONE_PATH is not allowed, enable `custom_build_dir` feature")
 	}
 
-	relDir, err := filepath.Rel(rootDir, dir)
+	// See: https://gitlab.com/gitlab-org/gitlab-runner/-/issues/25913
+	relDir, err := filepath.Rel(helpers.ToSlash(rootDir), helpers.ToSlash(dir))
 	if err != nil {
 		return "", &BuildError{Inner: err}
 	}
 	if strings.HasPrefix(relDir, "..") {
-		return "", MakeBuildError("the %s=%q has to be within %q", overrideKey, dir, rootDir)
+		return "", MakeBuildError("the GIT_CLONE_PATH=%q has to be within %q", dir, rootDir)
 	}
 
 	return path.Clean(dir), nil
@@ -316,7 +313,7 @@ func (b *Build) StartBuild(
 	b.RefreshAllVariables()
 
 	var err error
-	b.BuildDir, err = b.getCustomBuildDir(b.RootDir, "GIT_CLONE_PATH", customBuildDirEnabled, sharedDir)
+	b.BuildDir, err = b.getCustomBuildDir(b.RootDir, b.Settings().GitClonePath, customBuildDirEnabled, sharedDir)
 	if err != nil {
 		return err
 	}
@@ -334,6 +331,15 @@ func (b *Build) executeStage(ctx context.Context, buildStage BuildStage, executo
 
 	b.setCurrentStage(buildStage)
 	b.Log().WithField("build_stage", buildStage).Debug("Executing build stage")
+
+	defer func() {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			b.logger.Warningln(
+				string(buildStage) + " could not run to completion because the timeout was exceeded. " +
+					"For more control over job and script timeouts see: " +
+					"https://docs.gitlab.com/ee/ci/runners/configure_runners.html#set-script-and-after_script-timeouts")
+		}
+	}()
 
 	shell := executor.Shell()
 	if shell == nil {
@@ -390,6 +396,7 @@ func getPredefinedEnv(buildStage BuildStage) bool {
 	env := map[BuildStage]bool{
 		BuildStagePrepare:                  true,
 		BuildStageGetSources:               true,
+		BuildStageClearWorktree:            true,
 		BuildStageRestoreCache:             true,
 		BuildStageDownloadArtifacts:        true,
 		BuildStageAfterScript:              false,
@@ -412,6 +419,7 @@ func GetStageDescription(stage BuildStage) string {
 	descriptions := map[BuildStage]string{
 		BuildStagePrepare:                  "Preparing environment",
 		BuildStageGetSources:               "Getting source from Git repository",
+		BuildStageClearWorktree:            "Deleting all tracked and untracked files due to source fetch failure",
 		BuildStageRestoreCache:             "Restoring cache",
 		BuildStageDownloadArtifacts:        "Downloading artifacts",
 		BuildStageAfterScript:              "Running after_script",
@@ -446,8 +454,8 @@ func (b *Build) executeArchiveCache(ctx context.Context, state error, executor E
 	return b.executeStage(ctx, BuildStageArchiveOnFailureCache, executor)
 }
 
-//nolint:funlen,gocognit
-func (b *Build) executeScript(ctx context.Context, executor Executor) error {
+//nolint:gocognit
+func (b *Build) executeScript(ctx context.Context, trace JobTrace, executor Executor) error {
 	// track job start and create referees
 	startTime := time.Now()
 	b.createReferees(executor)
@@ -462,7 +470,7 @@ func (b *Build) executeScript(ctx context.Context, executor Executor) error {
 		)
 	}
 
-	err = b.attemptExecuteStage(ctx, BuildStageGetSources, executor, b.GetGetSourcesAttempts())
+	err = b.attemptGetSourcesStage(ctx, executor, b.GetGetSourcesAttempts())
 
 	if err == nil {
 		err = b.attemptExecuteStage(ctx, BuildStageRestoreCache, executor, b.GetRestoreCacheAttempts())
@@ -480,6 +488,10 @@ func (b *Build) executeScript(ctx context.Context, executor Executor) error {
 		scriptCtx, cancel := timeouts["RUNNER_SCRIPT_TIMEOUT"]()
 		defer cancel()
 
+		// update trace's cancel function so that the main script can be cancelled,
+		// with after_script and later stages to still complete.
+		trace.SetCancelFunc(cancel)
+
 		for _, s := range b.Steps {
 			// after_script has a separate BuildStage. See common.BuildStageAfterScript
 			if s.Name == StepNameAfterScript {
@@ -491,23 +503,43 @@ func (b *Build) executeScript(ctx context.Context, executor Executor) error {
 			}
 		}
 
+		switch {
+		// if parent context is fine but script context was cancelled we ensure the build error
+		// failure reason is "canceled".
+		case ctx.Err() == nil && errors.Is(scriptCtx.Err(), context.Canceled):
+			err = &BuildError{
+				Inner:         ErrJobCanceled,
+				FailureReason: JobCanceled,
+			}
+
+			b.logger.Warningln("script canceled externally (UI, API)")
+
+		// If the parent context reached deadline, don't do anything different than usual.
+		// If the script context reached deadline, return the deadline error.
+		case !errors.Is(ctx.Err(), context.DeadlineExceeded) && errors.Is(scriptCtx.Err(), context.DeadlineExceeded):
+			err = &BuildError{
+				Inner:         fmt.Errorf("%w: %w", ErrJobScriptTimeout, scriptCtx.Err()),
+				FailureReason: JobExecutionTimeout,
+			}
+		}
+
 		afterScriptCtx, cancel := timeouts["RUNNER_AFTER_SCRIPT_TIMEOUT"]()
 		defer cancel()
 
 		if afterScriptErr := b.executeAfterScript(afterScriptCtx, err, executor); afterScriptErr != nil {
+			// the parent deadline being exceeded is reported at a later stage, so we
+			// only focus on errors specific to after_script here.
 			if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				// the parent deadline being exceeded is reported at a later stage, so we
-				// only focus on errors specific to after_script here
-				b.logger.Warningln("after_script failed, but job will continue unaffected:", afterScriptErr)
-			}
-		}
+				// By default after-script ignores errors, but this can
+				// be disabled via the AFTER_SCRIPT_IGNORE_ERRORS variable.
 
-		// If the parent context reached deadline, don't do anything different than usual.
-		// If the script context reached deadline, return the deadline error.
-		if !errors.Is(ctx.Err(), context.DeadlineExceeded) && errors.Is(scriptCtx.Err(), context.DeadlineExceeded) {
-			err = &BuildError{
-				Inner:         fmt.Errorf("script timeout context: %w", scriptCtx.Err()),
-				FailureReason: JobExecutionTimeout,
+				if b.Settings().AfterScriptIgnoreErrors {
+					b.logger.Warningln("after_script failed, but job will continue unaffected:", afterScriptErr)
+				} else if err == nil {
+					// If there's an existing error don't overwrite it with
+					// the after-script error.
+					err = afterScriptErr
+				}
 			}
 		}
 	}
@@ -598,6 +630,30 @@ func (b *Build) executeUploadReferees(ctx context.Context, startTime, endTime ti
 	}
 }
 
+func (b *Build) attemptGetSourcesStage(
+	ctx context.Context,
+	executor Executor,
+	attempts int,
+) (err error) {
+	if attempts < 1 || attempts > 10 {
+		return fmt.Errorf("number of attempts out of the range [1, 10] for stage: %s", BuildStageGetSources)
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt == 1 {
+			// If GetSources fails we delete all tracked and untracked files. This is
+			// because Git's submodule support has various bugs that cause fetches to
+			// fail if submodules have changed.
+			if err = b.executeStage(ctx, BuildStageClearWorktree, executor); err != nil {
+				continue
+			}
+		}
+		if err = b.executeStage(ctx, BuildStageGetSources, executor); err == nil {
+			return
+		}
+	}
+	return
+}
+
 func (b *Build) attemptExecuteStage(
 	ctx context.Context,
 	buildStage BuildStage,
@@ -631,20 +687,20 @@ func (b *Build) handleError(err error) error {
 }
 
 func (b *Build) runtimeStateAndError(err error) (BuildRuntimeState, error) {
-	switch err {
-	case context.Canceled:
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, ErrJobCanceled):
 		return BuildRunRuntimeCanceled, &BuildError{
-			Inner:         errors.New("canceled"),
+			Inner:         ErrJobCanceled,
 			FailureReason: JobCanceled,
 		}
 
-	case context.DeadlineExceeded:
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, ErrJobScriptTimeout):
 		return BuildRunRuntimeTimedout, &BuildError{
 			Inner:         fmt.Errorf("execution took longer than %v seconds", b.GetBuildTimeout()),
 			FailureReason: JobExecutionTimeout,
 		}
 
-	case nil:
+	case err == nil:
 		return BuildRunRuntimeSuccess, nil
 
 	default:
@@ -652,8 +708,7 @@ func (b *Build) runtimeStateAndError(err error) (BuildRuntimeState, error) {
 	}
 }
 
-//nolint:funlen
-func (b *Build) run(ctx context.Context, executor Executor) (err error) {
+func (b *Build) run(ctx context.Context, trace JobTrace, executor Executor) (err error) {
 	b.setCurrentState(BuildRunRuntimeRunning)
 
 	buildFinish := make(chan error, 1)
@@ -681,14 +736,14 @@ func (b *Build) run(ctx context.Context, executor Executor) (err error) {
 			}
 		}()
 
-		buildFinish <- b.executeScript(runContext, executor)
+		buildFinish <- b.executeScript(runContext, trace, executor)
 	}()
 
 	// Wait for signals: cancel, timeout, abort or finish
 	b.Log().Debugln("Waiting for signals...")
 	select {
 	case <-ctx.Done():
-		err = b.handleError(ctx.Err())
+		err = b.handleError(context.Cause(ctx))
 
 	case signal := <-b.SystemInterrupt:
 		err = &BuildError{
@@ -705,7 +760,7 @@ func (b *Build) run(ctx context.Context, executor Executor) (err error) {
 		// return early because we're no longer waiting for the build
 		// to finish.
 		if ctx.Err() != nil {
-			return b.handleError(ctx.Err())
+			return b.handleError(context.Cause(ctx))
 		}
 
 		if err != nil {
@@ -767,7 +822,7 @@ func (b *Build) retryCreateExecutor(
 		if errors.As(err, &buildErr) {
 			return nil, err
 		} else if options.Context.Err() != nil {
-			return nil, b.handleError(options.Context.Err())
+			return nil, b.handleError(context.Cause(options.Context))
 		}
 
 		logger.SoftErrorln("Preparation failed:", err)
@@ -846,13 +901,14 @@ func (b *Build) getTerminalTimeout(ctx context.Context, timeout time.Duration) t
 // If an error cannot be unwrapped to `BuildError`, `SystemFailure`
 // is used as the failure reason.
 func (b *Build) setTraceStatus(trace JobTrace, err error) {
-	logger := b.logger.WithFields(logrus.Fields{
+	logger := buildlogger.New(trace, b.Log().WithFields(logrus.Fields{
 		"duration_s": b.Duration().Seconds(),
-	})
+	}), buildlogger.Options{Timestamping: b.IsFeatureFlagOn(featureflags.UseTimestamps)})
+	defer logger.Close()
 
 	if err == nil {
 		logger.Infoln("Job succeeded")
-		trace.Success()
+		logTerminationError(logger, "Success", trace.Success())
 
 		return
 	}
@@ -867,16 +923,26 @@ func (b *Build) setTraceStatus(trace JobTrace, err error) {
 		logger.SoftErrorln(msg)
 
 		trace.SetSupportedFailureReasonMapper(newFailureReasonMapper(b.Features.FailureReasons))
-		trace.Fail(err, JobFailureData{
+		err = trace.Fail(err, JobFailureData{
 			Reason:   buildError.FailureReason,
 			ExitCode: buildError.ExitCode,
 		})
+		logTerminationError(logger, "Fail", err)
 
 		return
 	}
 
 	logger.Errorln("Job failed (system failure):", err)
-	trace.Fail(err, JobFailureData{Reason: RunnerSystemFailure})
+	logTerminationError(logger, "Fail", trace.Fail(err, JobFailureData{Reason: RunnerSystemFailure}))
+}
+
+func logTerminationError(logger buildlogger.Logger, name string, err error) {
+	if err == nil {
+		return
+	}
+
+	logger = logger.WithFields(logrus.Fields{"error": err})
+	logger.Errorln(fmt.Sprintf("Job trace termination %q failed", name))
 }
 
 func (b *Build) setExecutorStageResolver(resolver func() ExecutorStage) {
@@ -898,11 +964,6 @@ func (b *Build) CurrentExecutorStage() ExecutorStage {
 }
 
 func (b *Build) Run(globalConfig *Config, trace JobTrace) (err error) {
-	b.logUsedImages()
-
-	b.logger = buildlogger.New(trace, b.Log())
-	b.printRunningWithHeader()
-
 	b.setCurrentState(BuildRunStatePending)
 
 	// These defers are ordered because runBuild could panic and the recover needs to handle that panic.
@@ -917,17 +978,29 @@ func (b *Build) Run(globalConfig *Config, trace JobTrace) (err error) {
 		}
 	}()
 
-	err = b.resolveSecrets()
+	b.logUsedImages()
+	b.printRunningWithHeader(trace)
+
+	err = b.resolveSecrets(trace)
 	if err != nil {
 		return err
 	}
 
 	b.expandContainerOptions()
 
+	b.logger = buildlogger.New(trace, b.Log(), buildlogger.Options{
+		MaskPhrases:       b.GetAllVariables().Masked(),
+		MaskTokenPrefixes: b.JobResponse.Features.TokenMaskPrefixes,
+		Timestamping:      b.IsFeatureFlagOn(featureflags.UseTimestamps),
+	})
+	defer b.logger.Close()
+
 	ctx, cancel := context.WithTimeout(context.Background(), b.GetBuildTimeout())
 	defer cancel()
 
 	b.configureTrace(trace, cancel)
+
+	b.printSettingErrors()
 
 	options := b.createExecutorPrepareOptions(ctx, globalConfig)
 	provider := GetExecutorProvider(b.Runner.Executor)
@@ -946,7 +1019,13 @@ func (b *Build) Run(globalConfig *Config, trace JobTrace) (err error) {
 	}
 	defer executor.Cleanup()
 
-	err = b.run(ctx, executor)
+	// override context that can be canceled by the executor if supported
+	if withContext, ok := b.ExecutorData.(WithContext); ok {
+		ctx, cancel = withContext.WithContext(ctx)
+		defer cancel()
+	}
+
+	err = b.run(ctx, trace, executor)
 	if errWait := b.waitForTerminal(ctx, globalConfig.SessionServer.GetSessionTimeout()); errWait != nil {
 		b.Log().WithError(errWait).Debug("Stopped waiting for terminal")
 	}
@@ -973,10 +1052,6 @@ func (b *Build) logUsedImages() {
 func (b *Build) configureTrace(trace JobTrace, cancel context.CancelFunc) {
 	trace.SetCancelFunc(cancel)
 	trace.SetAbortFunc(cancel)
-	trace.SetMasked(MaskOptions{
-		Phrases:       b.GetAllVariables().Masked(),
-		TokenPrefixes: b.JobResponse.Features.TokenMaskPrefixes,
-	})
 }
 
 func (b *Build) createExecutorPrepareOptions(ctx context.Context, globalConfig *Config) ExecutorPrepareOptions {
@@ -989,7 +1064,7 @@ func (b *Build) createExecutorPrepareOptions(ctx context.Context, globalConfig *
 	}
 }
 
-func (b *Build) resolveSecrets() error {
+func (b *Build) resolveSecrets(trace JobTrace) error {
 	if b.Secrets == nil {
 		return nil
 	}
@@ -1000,7 +1075,12 @@ func (b *Build) resolveSecrets() error {
 		Name:        string(BuildStageResolveSecrets),
 		SkipMetrics: !b.JobResponse.Features.TraceSections,
 		Run: func() error {
-			resolver, err := b.secretsResolver(&b.logger, GetSecretResolverRegistry(), b.IsFeatureFlagOn)
+			logger := buildlogger.New(trace, b.Log(), buildlogger.Options{
+				Timestamping: b.IsFeatureFlagOn(featureflags.UseTimestamps),
+			})
+			defer logger.Close()
+
+			resolver, err := b.secretsResolver(&logger, GetSecretResolverRegistry(), b.IsFeatureFlagOn)
 			if err != nil {
 				return fmt.Errorf("creating secrets resolver: %w", err)
 			}
@@ -1134,12 +1214,12 @@ func (b *Build) GetSharedEnvVariable() JobVariable {
 	return env
 }
 
-func (b *Build) GetTLSVariables(caFile, certFile, keyFile string) JobVariables {
+func (b *Build) GetCITLSVariables() JobVariables {
 	variables := JobVariables{}
 
 	if b.TLSCAChain != "" {
 		variables = append(variables, JobVariable{
-			Key:      caFile,
+			Key:      tls.VariableCAFile,
 			Value:    b.TLSCAChain,
 			Public:   true,
 			Internal: true,
@@ -1151,14 +1231,14 @@ func (b *Build) GetTLSVariables(caFile, certFile, keyFile string) JobVariables {
 		variables = append(
 			variables,
 			JobVariable{
-				Key:      certFile,
+				Key:      tls.VariableCertFile,
 				Value:    b.TLSAuthCert,
 				Public:   true,
 				Internal: true,
 				File:     true,
 			},
 			JobVariable{
-				Key:      keyFile,
+				Key:      tls.VariableKeyFile,
 				Value:    b.TLSAuthKey,
 				Internal: true,
 				File:     true,
@@ -1169,10 +1249,6 @@ func (b *Build) GetTLSVariables(caFile, certFile, keyFile string) JobVariables {
 	return variables
 }
 
-func (b *Build) GetCITLSVariables() JobVariables {
-	return b.GetTLSVariables(tls.VariableCAFile, tls.VariableCertFile, tls.VariableKeyFile)
-}
-
 func (b *Build) IsSharedEnv() bool {
 	return b.ExecutorFeatures.Shared
 }
@@ -1181,6 +1257,7 @@ func (b *Build) IsSharedEnv() bool {
 // any cached results and reconstruct/expand all job variables.
 func (b *Build) RefreshAllVariables() {
 	b.allVariables = nil
+	b.buildSettings = nil
 }
 
 func (b *Build) GetAllVariables() JobVariables {
@@ -1227,86 +1304,43 @@ func (b *Build) expandContainerOptions() {
 	}
 }
 
-func (b *Build) getURLWithAuth(URL string) string {
-	u, _ := url.Parse(URL)
-
-	if u.Scheme == "ssh" {
-		if u.User == nil {
-			u.User = url.User("git")
-		}
-	} else {
-		u.User = url.UserPassword("gitlab-ci-token", b.Token)
+// withUrlHelper lazyly sets up the correct url helper, stores it for the rest of the lifetime of the build, and returns
+// the appropriate url helper.
+func (b *Build) withUrlHelper() urlHelper {
+	if b.urlHelper != nil {
+		return b.urlHelper
 	}
 
-	return u.String()
+	urlHelperConfig := urlHelperConfig{
+		CloneURL:               b.Runner.CloneURL,
+		CredentialsURL:         b.Runner.RunnerCredentials.URL,
+		RepoURL:                b.GitInfo.RepoURL,
+		GitSubmoduleForceHTTPS: b.Settings().GitSubmoduleForceHTTPS,
+		Token:                  b.Token,
+		CiProjectPath:          b.GetAllVariables().Value("CI_PROJECT_PATH"),
+		CiServerShellSshPort:   b.GetAllVariables().Value("CI_SERVER_SHELL_SSH_PORT"),
+		CiServerShellSshHost:   b.GetAllVariables().Value("CI_SERVER_SHELL_SSH_HOST"),
+		CiServerHost:           b.GetAllVariables().Value("CI_SERVER_HOST"),
+	}
+
+	urlHelper := &authenticatedURLHelper{&urlHelperConfig}
+	b.urlHelper = urlHelper
+
+	if b.IsFeatureFlagOn(featureflags.GitURLsWithoutTokens) {
+		b.urlHelper = &unauthenticatedURLHelper{urlHelper}
+	}
+
+	return b.urlHelper
 }
 
-// GetRemoteURL checks if the default clone URL is overwritten by the runner
-// configuration option: 'CloneURL'. If it is, we use that to create the clone
-// URL.
-func (b *Build) GetRemoteURL() string {
-	u, _ := url.Parse(b.Runner.CloneURL)
-
-	if u == nil || u.Scheme == "" {
-		return b.GitInfo.RepoURL
-	}
-
-	projectPath := b.GetAllVariables().Value("CI_PROJECT_PATH") + ".git"
-	u.Path = path.Join(u.Path, projectPath)
-
-	return b.getURLWithAuth(u.String())
+// GetRemoteURL uses the urlHelper to get the remote URL used for fetching the repo.
+func (b *Build) GetRemoteURL() (string, error) {
+	return b.withUrlHelper().GetRemoteURL()
 }
 
-func (b *Build) getBaseURL() string {
-	u, _ := url.Parse(b.Runner.CloneURL)
-
-	if u == nil || u.Scheme == "" {
-		return b.Runner.RunnerCredentials.URL
-	}
-
-	return u.String()
-}
-
-func (b *Build) getURLInsteadOf(target string, source string) []string {
-	return []string{"-c", fmt.Sprintf("url.%s.insteadOf=%s", target, source)}
-}
-
-// GetURLInsteadOfArgs rewrites a plain HTTPS base URL and the most commonly used SSH/Git
-// protocol URLs (including custom SSH ports) into an HTTPS URL with injected job token
-// auth, and returns an array of strings to pass as options to git commands.
-func (b *Build) GetURLInsteadOfArgs() []string {
-	baseURL := strings.TrimRight(b.getBaseURL(), "/")
-	if !strings.HasPrefix(baseURL, "http") {
-		return []string{}
-	}
-
-	baseURLWithAuth := b.getURLWithAuth(baseURL)
-
-	// https://example.com/ 		-> https://gitlab-ci-token:abc123@example.com/
-	args := b.getURLInsteadOf(baseURLWithAuth, baseURL)
-
-	if b.IsForceHTTPSEnabled() {
-		ciServerPort := b.GetAllVariables().Value("CI_SERVER_SHELL_SSH_PORT")
-		ciServerHost := b.GetAllVariables().Value("CI_SERVER_SHELL_SSH_HOST")
-		if ciServerHost == "" {
-			ciServerHost = b.GetAllVariables().Value("CI_SERVER_HOST")
-		}
-
-		if ciServerPort == "" || ciServerPort == "22" {
-			// git@example.com: 		-> https://gitlab-ci-token:abc123@example.com/
-			baseGitURL := fmt.Sprintf("git@%s:", ciServerHost)
-
-			args = append(args, b.getURLInsteadOf(baseURLWithAuth+"/", baseGitURL)...)
-			// ssh://git@example.com/ 	-> https://gitlab-ci-token:abc123@example.com/
-			baseSSHGitURL := fmt.Sprintf("ssh://git@%s", ciServerHost)
-			args = append(args, b.getURLInsteadOf(baseURLWithAuth, baseSSHGitURL)...)
-		} else {
-			// ssh://git@example.com:8022/ 	-> https://gitlab-ci-token:abc123@example.com/
-			baseSSHGitURLWithPort := fmt.Sprintf("ssh://git@%s:%s", ciServerHost, ciServerPort)
-			args = append(args, b.getURLInsteadOf(baseURLWithAuth, baseSSHGitURLWithPort)...)
-		}
-	}
-	return args
+// GetURLInsteadOfArgs uses the urlHelper to generate insteadOf URLs to pass on to git.
+func (b *Build) GetURLInsteadOfArgs() ([]string, error) {
+	return b.withUrlHelper().GetURLInsteadOfArgs()
 }
 
 type stageTimeout struct {
@@ -1367,182 +1401,86 @@ func (b *Build) getStageTimeoutContexts(parent context.Context, timeouts ...stag
 }
 
 func (b *Build) GetGitStrategy() GitStrategy {
-	switch b.GetAllVariables().Value("GIT_STRATEGY") {
-	case "clone":
-		return GitClone
+	return b.Settings().GitStrategy
+}
 
-	case "fetch":
-		return GitFetch
-
-	case "none":
-		return GitNone
-
-	default:
-		if b.AllowGitFetch {
-			return GitFetch
-		}
-
-		return GitClone
+func (b *Build) GetRepositoryObjectFormat() string {
+	if b.GitInfo.RepoObjectFormat == "" {
+		return DefaultObjectFormat
 	}
+
+	return b.GitInfo.RepoObjectFormat
 }
 
 func (b *Build) GetGitCheckout() bool {
-	if b.GetGitStrategy() == GitNone {
+	if b.GetGitStrategy() == GitNone || b.GetGitStrategy() == GitEmpty {
 		return false
 	}
 
-	strCheckout := b.GetAllVariables().Value("GIT_CHECKOUT")
-	if strCheckout == "" {
-		return true
-	}
-
-	checkout, err := strconv.ParseBool(strCheckout)
-	if err != nil {
-		return true
-	}
-	return checkout
+	return b.Settings().GitCheckout
 }
 
 func (b *Build) GetSubmoduleStrategy() SubmoduleStrategy {
-	if b.GetGitStrategy() == GitNone {
+	if b.GetGitStrategy() == GitNone || b.GetGitStrategy() == GitEmpty {
 		return SubmoduleNone
 	}
-	switch b.GetAllVariables().Value("GIT_SUBMODULE_STRATEGY") {
-	case "normal":
-		return SubmoduleNormal
 
-	case "recursive":
-		return SubmoduleRecursive
-
-	case "none", "":
-		// Default (legacy) behavior is to not update/init submodules
-		return SubmoduleNone
-
-	default:
-		// Will cause an error in AbstractShell) writeSubmoduleUpdateCmds
-		return SubmoduleInvalid
-	}
+	return b.Settings().GitSubmoduleStrategy
 }
 
 // GetSubmodulePaths https://git-scm.com/docs/git-submodule#Documentation/git-submodule.txt-ltpathgt82308203
 func (b *Build) GetSubmodulePaths() ([]string, error) {
-	paths := b.GetAllVariables().Value("GIT_SUBMODULE_PATHS")
-	toks := strings.Fields(paths)
+	toks := b.Settings().GitSubmodulePaths
 	for _, tok := range toks {
 		if tok == ":(exclude)" {
-			return nil, fmt.Errorf("invalid submodule pathspec '%s'", paths)
+			return nil, fmt.Errorf("GIT_SUBMODULE_PATHS: invalid submodule pathspec %q", toks)
 		}
 	}
 	return toks, nil
 }
 
 func (b *Build) GetSubmoduleDepth() int {
-	depth, err := strconv.Atoi(b.GetAllVariables().Value("GIT_SUBMODULE_DEPTH"))
-	if err != nil {
-		return b.GitInfo.Depth
-	}
-	return depth
+	return b.Settings().GitSubmoduleDepth
 }
 
 func (b *Build) GetGitCleanFlags() []string {
-	flags := b.GetAllVariables().Value("GIT_CLEAN_FLAGS")
-	if flags == "" {
-		flags = gitCleanFlagsDefault
-	}
-
-	if flags == gitCleanFlagsNone {
-		return []string{}
-	}
-
-	return strings.Fields(flags)
+	return b.Settings().GitCleanFlags
 }
 
 func (b *Build) GetGitFetchFlags() []string {
-	flags := b.GetAllVariables().Value("GIT_FETCH_EXTRA_FLAGS")
-	if flags == "" {
-		flags = gitFetchFlagsDefault
-	}
-
-	if flags == gitFetchFlagsNone {
-		return []string{}
-	}
-
-	return strings.Fields(flags)
+	return b.Settings().GitFetchExtraFlags
 }
 
 func (b *Build) GetGitSubmoduleUpdateFlags() []string {
-	flags := b.GetAllVariables().Value("GIT_SUBMODULE_UPDATE_FLAGS")
-	return strings.Fields(flags)
+	return b.Settings().GitSubmoduleUpdateFlags
 }
 
 func (b *Build) IsDebugTraceEnabled() bool {
-	trace, err := strconv.ParseBool(b.GetAllVariables().Value("CI_DEBUG_TRACE"))
-	if err != nil {
-		trace = false
-	}
-
-	if b.Runner.DebugTraceDisabled {
-		if trace {
-			b.logger.Warningln("CI_DEBUG_TRACE usage is disabled on this Runner")
-		}
-
-		return false
-	}
-
-	return trace
+	return b.Settings().CIDebugTrace
 }
 
 func (b *Build) GetDockerAuthConfig() string {
-	return b.GetAllVariables().Value("DOCKER_AUTH_CONFIG")
+	return b.Settings().DockerAuthConfig
 }
 
 func (b *Build) GetGetSourcesAttempts() int {
-	retries, err := strconv.Atoi(b.GetAllVariables().Value("GET_SOURCES_ATTEMPTS"))
-	if err != nil {
-		return DefaultGetSourcesAttempts
-	}
-	return retries
+	return b.Settings().GetSourcesAttempts
 }
 
 func (b *Build) GetDownloadArtifactsAttempts() int {
-	retries, err := strconv.Atoi(b.GetAllVariables().Value("ARTIFACT_DOWNLOAD_ATTEMPTS"))
-	if err != nil {
-		return DefaultArtifactDownloadAttempts
-	}
-	return retries
+	return b.Settings().ArtifactDownloadAttempts
 }
 
 func (b *Build) GetRestoreCacheAttempts() int {
-	retries, err := strconv.Atoi(b.GetAllVariables().Value("RESTORE_CACHE_ATTEMPTS"))
-	if err != nil {
-		return DefaultRestoreCacheAttempts
-	}
-	return retries
+	return b.Settings().RestoreCacheAttempts
 }
 
 func (b *Build) GetCacheRequestTimeout() int {
-	timeout, err := strconv.Atoi(b.GetAllVariables().Value("CACHE_REQUEST_TIMEOUT"))
-	if err != nil {
-		return DefaultCacheRequestTimeout
-	}
-	return timeout
+	return b.Settings().CacheRequestTimeout
 }
 
-func (b *Build) GetExecutorJobSectionAttempts() (int, error) {
-	attempts, err := strconv.Atoi(b.GetAllVariables().Value(ExecutorJobSectionAttempts))
-	if err != nil {
-		return DefaultExecutorStageAttempts, nil
-	}
-
-	if validAttempts(attempts) {
-		return 0, &invalidAttemptError{key: ExecutorJobSectionAttempts}
-	}
-
-	return attempts, nil
-}
-
-func validAttempts(attempts int) bool {
-	return attempts < 1 || attempts > 10
+func (b *Build) GetExecutorJobSectionAttempts() int {
+	return b.Settings().ExecutorJobSectionAttempts
 }
 
 func (b *Build) StartedAt() time.Time {
@@ -1551,6 +1489,11 @@ func (b *Build) StartedAt() time.Time {
 
 func (b *Build) Duration() time.Duration {
 	return time.Since(b.createdAt)
+}
+
+type urlHelper interface {
+	GetRemoteURL() (string, error)
+	GetURLInsteadOfArgs() ([]string, error)
 }
 
 func NewBuild(
@@ -1576,14 +1519,8 @@ func NewBuild(
 }
 
 func (b *Build) IsFeatureFlagOn(name string) bool {
-	if b.Runner.IsFeatureFlagDefined(name) {
-		return b.Runner.IsFeatureFlagOn(name)
-	}
-
-	return featureflags.IsOn(
-		b.Log().WithField("name", name),
-		b.GetAllVariables().Get(name),
-	)
+	val, ok := b.Settings().FeatureFlags[name]
+	return ok && val
 }
 
 // getFeatureFlagInfo returns the status of feature flags that differ
@@ -1601,10 +1538,15 @@ func (b *Build) getFeatureFlagInfo() string {
 	return strings.Join(statuses, ", ")
 }
 
-func (b *Build) printRunningWithHeader() {
-	b.logger.Println("Running with", AppVersion.Line())
+func (b *Build) printRunningWithHeader(trace JobTrace) {
+	logger := buildlogger.New(trace, b.Log(), buildlogger.Options{
+		Timestamping: b.IsFeatureFlagOn(featureflags.UseTimestamps),
+	})
+	defer logger.Close()
+
+	logger.Println("Running with", AppVersion.Line())
 	if b.Runner != nil && b.Runner.ShortDescription() != "" {
-		b.logger.Println(fmt.Sprintf(
+		logger.Println(fmt.Sprintf(
 			"  on %s %s, system ID: %s",
 			b.Runner.Name,
 			b.Runner.ShortDescription(),
@@ -1612,46 +1554,24 @@ func (b *Build) printRunningWithHeader() {
 		))
 	}
 	if featureInfo := b.getFeatureFlagInfo(); featureInfo != "" {
-		b.logger.Println("  feature flags:", featureInfo)
+		logger.Println("  feature flags:", featureInfo)
+	}
+}
+
+func (b *Build) printSettingErrors() {
+	if len(b.Settings().Errors) > 0 {
+		b.logger.Warningln(errors.Join(b.Settings().Errors...))
 	}
 }
 
 func (b *Build) IsLFSSmudgeDisabled() bool {
-	disabled, err := strconv.ParseBool(b.GetAllVariables().Value("GIT_LFS_SKIP_SMUDGE"))
-	if err != nil {
-		return false
-	}
-
-	return disabled
+	return b.Settings().GitLFSSkipSmudge
 }
 
 func (b *Build) IsCIDebugServiceEnabled() bool {
-	debugServices := b.GetAllVariables().Value("CI_DEBUG_SERVICES")
-
-	if debugServices == "" {
-		return false
-	}
-
-	enabled, err := strconv.ParseBool(debugServices)
-	if err != nil {
-		b.logger.Warningln(fmt.Sprintf(
-			"failed to parse value '%s' for CI_DEBUG_SERVICES variable: %s",
-			debugServices,
-			err.Error(),
-		))
-	}
-	return enabled
+	return b.Settings().CIDebugServices
 }
 
 func (b *Build) IsDebugModeEnabled() bool {
 	return b.IsDebugTraceEnabled() || b.IsCIDebugServiceEnabled()
-}
-
-func (b *Build) IsForceHTTPSEnabled() bool {
-	enabled, err := strconv.ParseBool(b.GetAllVariables().Value("GIT_SUBMODULE_FORCE_HTTPS"))
-	if err != nil {
-		return false
-	}
-
-	return enabled
 }

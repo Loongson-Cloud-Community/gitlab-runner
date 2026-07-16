@@ -14,7 +14,10 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
 )
 
-const BashDetectShellScript = `if [ -x /usr/local/bin/bash ]; then
+const (
+	Bash = "bash"
+
+	BashDetectShellScript = `if [ -x /usr/local/bin/bash ]; then
 	exec /usr/local/bin/bash $@
 elif [ -x /usr/bin/bash ]; then
 	exec /usr/bin/bash $@
@@ -35,13 +38,13 @@ fi
 
 `
 
-// This script is indented to be run in docker or kubernetes containers only to ensure graceful shutdown of build,
-// service and potentially other containers. It sends SIGTERM to all PIDs excluding itself and 1, in decreasing numeric
-// order, positing that the higher PIDs are likely the processes blocking and thus preventing the container from
-// shutting down cleanly. The inner while loop waits for up to 5 seconds for the last killed PID to exit before moving
-// onto the next PID. Note that processes that are shells will ignore SIGTERM anyway, so this script is not as heavy
-// handed as it might appear.
-const ContainerSigTermScriptForLinux = `PROCS=$(cd /proc && ls -rvd [0-9]*) &&
+	// This script is indented to be run in docker or kubernetes containers only to ensure graceful shutdown of build,
+	// service and potentially other containers. It sends SIGTERM to all PIDs excluding itself and 1, in decreasing numeric
+	// order, positing that the higher PIDs are likely the processes blocking and thus preventing the container from
+	// shutting down cleanly. The inner while loop waits for up to 5 seconds for the last killed PID to exit before moving
+	// onto the next PID. Note that processes that are shells will ignore SIGTERM anyway, so this script is not as heavy
+	// handed as it might appear.
+	ContainerSigTermScriptForLinux = `PROCS=$(cd /proc && ls -rvd [0-9]*) &&
 for P in $PROCS; do
 	if [ $$ -ne $P ] && [ $P -ne 1 ]; then
 		kill -TERM $P 2>/dev/null &&
@@ -53,9 +56,9 @@ for P in $PROCS; do
 done
 `
 
-// bashJSONTerminationScript prints a json log-line to provide exit code context to
-// executors that cannot directly retrieve the exit status of the script.
-const bashJSONTerminationScript = `runner_script_trap() {
+	// bashJSONTerminationScript prints a json log-line to provide exit code context to
+	// executors that cannot directly retrieve the exit status of the script.
+	bashJSONTerminationScript = `runner_script_trap() {
 	exit_code=$?
 	out_json="{\"command_exit_code\": $exit_code, \"script\": \"$0\"}"
 
@@ -67,9 +70,16 @@ const bashJSONTerminationScript = `runner_script_trap() {
 trap runner_script_trap EXIT
 `
 
-const bashJSONInitializationScript = `start_json="{\"script\": \"$0\"}"
+	// When the job is cancelled through the UI, GitLab Runner sends SIGTERM to
+	// all PIDs related to the stage script.
+	// On Bash version 4, the procession termination dumps the executed script in the job logs.
+	// To prevent this behaviour the TERM signals are trapped and cause the script to exit 1.
+	bashExitOnScriptTerminationSignal = `trap exit 1 TERM`
+
+	bashJSONInitializationScript = `start_json="{\"script\": \"$0\"}"
 echo "$start_json"
 `
+)
 
 type BashShell struct {
 	AbstractShell
@@ -84,7 +94,6 @@ type BashWriter struct {
 
 	checkForErrors                   bool
 	useNewEval                       bool
-	useNewEscape                     bool
 	usePosixEscape                   bool
 	useJSONInitializationTermination bool
 
@@ -97,7 +106,6 @@ func NewBashWriter(build *common.Build, shell string) *BashWriter {
 		Shell:          shell,
 		checkForErrors: build.IsFeatureFlagOn(featureflags.EnableBashExitCodeCheck),
 		useNewEval:     build.IsFeatureFlagOn(featureflags.UseNewEvalStrategy),
-		useNewEscape:   build.IsFeatureFlagOn(featureflags.UseNewShellEscape),
 		usePosixEscape: build.IsFeatureFlagOn(featureflags.PosixlyCorrectEscapes),
 		// useJSONInitializationTermination is only used for kubernetes executor when
 		// the feature flag FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY is set to false
@@ -136,7 +144,7 @@ func (b *BashWriter) Unindent() {
 }
 
 func (b *BashWriter) Command(command string, arguments ...string) {
-	b.Line(b.buildCommand(b.escapeNoLegacy, command, arguments...))
+	b.Line(b.buildCommand(b.escape, command, arguments...))
 	b.CheckForErrors()
 }
 
@@ -208,13 +216,13 @@ func (b *BashWriter) IfFile(path string) {
 }
 
 func (b *BashWriter) IfCmd(cmd string, arguments ...string) {
-	cmdline := b.buildCommand(b.escapeNoLegacy, cmd, arguments...)
+	cmdline := b.buildCommand(b.escape, cmd, arguments...)
 	b.Linef("if %s >/dev/null 2>&1; then", cmdline)
 	b.Indent()
 }
 
 func (b *BashWriter) IfCmdWithOutput(cmd string, arguments ...string) {
-	cmdline := b.buildCommand(b.escapeNoLegacy, cmd, arguments...)
+	cmdline := b.buildCommand(b.escape, cmd, arguments...)
 	b.Linef("if %s; then", cmdline)
 	b.Indent()
 }
@@ -319,6 +327,8 @@ func (b *BashWriter) Finish(trace bool) string {
 		buf.WriteString("#!/usr/bin/env " + b.Shell + "\n\n")
 	}
 
+	buf.WriteString(bashExitOnScriptTerminationSignal + "\n\n")
+
 	if b.useJSONInitializationTermination {
 		buf.WriteString(bashJSONInitializationScript)
 		buf.WriteString(bashJSONTerminationScript)
@@ -347,25 +357,38 @@ func (b *BashWriter) escape(input string) string {
 		return helpers.PosixShellEscape(input)
 	}
 
-	if b.useNewEscape {
-		return helpers.ShellEscape(input)
-	}
-
-	return helpers.ShellEscapeLegacy(input)
-}
-
-func (b *BashWriter) escapeNoLegacy(input string) string {
-	// We don't want to use the `escape` function since the legacy
-	// escape will not always work for us, opening us for vulnerabilities
-	if b.usePosixEscape {
-		return helpers.PosixShellEscape(input)
-	}
-
 	return helpers.ShellEscape(input)
 }
 
 func (b *BashShell) GetName() string {
 	return b.Shell
+}
+
+// Setting up an immediately invoked function is a common pattern in git, to handle arguments which git passes to
+// helpers by just appending those to the script snippet.
+// For more docs on that, and custom git cred helpers in general, see:
+// https://git-scm.com/docs/gitcredentials#_custom_helpers
+const bashGitCredHelperScript = `f(){ if [ "$1" = "get" ] ; then echo "password=${CI_JOB_TOKEN}" ; fi ; } ; f`
+
+func (b *BashShell) GetGitCredHelperCommand() string {
+	return bashGitCredHelperScript
+}
+
+func (b *BashShell) GetEntrypointCommand(info common.ShellScriptInfo, probeFile string) []string {
+	script := b.bashDetectScript(info.Type == common.LoginShell)
+	if probeFile != "" {
+		script = fmt.Sprintf(">'%s'", probeFile) + "; " + script
+	}
+	return []string{"sh", "-c", script}
+}
+
+func (b *BashShell) bashDetectScript(loginShell bool) string {
+	args := ""
+	if loginShell {
+		args = "-l"
+	}
+
+	return strings.ReplaceAll(BashDetectShellScript, "$@", args)
 }
 
 func (b *BashShell) GetConfiguration(info common.ShellScriptInfo) (*common.ShellConfiguration, error) {
@@ -377,10 +400,8 @@ func (b *BashShell) GetConfiguration(info common.ShellScriptInfo) (*common.Shell
 	if info.Type == common.LoginShell {
 		script.CmdLine += " -l"
 		script.Arguments = []string{"-l"}
-		script.DockerCommand = []string{"sh", "-c", strings.ReplaceAll(BashDetectShellScript, "$@", "-l")}
-	} else {
-		script.DockerCommand = []string{"sh", "-c", strings.ReplaceAll(BashDetectShellScript, "$@", "")}
 	}
+	script.DockerCommand = []string{"sh", "-c", b.bashDetectScript(info.Type == common.LoginShell)}
 
 	if info.User == "" {
 		return script, nil

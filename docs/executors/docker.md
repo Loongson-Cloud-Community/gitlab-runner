@@ -4,7 +4,11 @@ group: Runner
 info: To determine the technical writer assigned to the Stage/Group associated with this page, see https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
 ---
 
-# Docker executor **(FREE ALL)**
+# Docker executor
+
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** GitLab.com, Self-managed
 
 GitLab Runner uses the Docker executor to run jobs on Docker images.
 
@@ -18,6 +22,10 @@ to run each job in a separate and isolated container. To connect to Docker Engin
 
 - The image and services you define in [`.gitlab-ci.yml`](https://docs.gitlab.com/ee/ci/yaml/index.html).
 - The configurations you define in [`config.toml`](../commands/index.md#configuration-file).
+
+Prerequisites:
+
+- [Install Docker](https://docs.docker.com/engine/install/).
 
 ## Docker executor workflow
 
@@ -118,7 +126,7 @@ Use the following keywords:
 
 - `image`: The name of the Docker image that the runner uses to run jobs.
   - Enter an image from the local Docker Engine, or any image in
-  Docker Hub. For more information, see the [Docker documentation](https://docs.docker.com/get-started/overview/).
+  Docker Hub. For more information, see the [Docker documentation](https://docs.docker.com/guides/getting-started/).
   - To define the image version, use a colon (`:`) to add a tag. If you don't specify a tag,
    Docker uses `latest` as the version.
 - `services`: The additional image that creates another container and links to the `image`. For more information about types of services, see [Services](https://docs.gitlab.com/ee/ci/services/).
@@ -249,7 +257,7 @@ Or:
 ```
 
 To set the default Docker address pool, use `default-address-pool` in
-[`dockerd`](https://docs.docker.com/engine/reference/commandline/dockerd/). If CIDR ranges
+[`dockerd`](https://docs.docker.com/reference/cli/dockerd/). If CIDR ranges
 are already used in the network, Docker networks may conflict with other networks on the host,
 including other Docker networks.
 
@@ -304,11 +312,23 @@ Linked containers share their environment variables.
 
 #### Overriding the MTU of the created network
 
-For some environments, like VMs in OpenStack, a custom MTU is necessary. The Docker daemon does not respect the MTU in `docker.json` (see [moby/moby#34981](https://github.com/moby/moby/issues/34981)), so you can set the `network_mtu` in your `config.toml` to any valid value. This instructs the Docker daemon to use the correct MTU for the newly-created network.
+For some environments, like virtual machines in OpenStack, a custom MTU is necessary.
+The Docker daemon does not respect the MTU in `docker.json` (see [Moby issue 34981](https://github.com/moby/moby/issues/34981)).
+You can set `network_mtu` in your `config.toml` to any valid value so
+the Docker daemon can use the correct MTU for the newly created network.
+You must also enable [`FF_NETWORK_PER_BUILD`](#create-a-network-for-each-job) for the override to take effect.
+
+The following configuration sets the MTU to `1402` for the network created for each job.
+Make sure to adjust the value to your specific environment requirements.
 
 ```toml
-[runners.docker]
-  network_mtu = 1402
+[[runners]]
+  (...)
+  executor = "docker"
+  [runners.docker]
+    network_mtu = 1402
+    [runners.feature_flags]
+      FF_NETWORK_PER_BUILD = true
 ```
 
 ## Restrict Docker images and services
@@ -388,7 +408,7 @@ required to test if there is a lot of I/O related work, such as with databases.
 
 If you use the `tmpfs` and `services_tmpfs` options in the runner configuration,
 you can specify multiple paths, each with its own options. For more information, see the
-[Docker documentation](https://docs.docker.com/engine/reference/commandline/run/#mount-tmpfs-tmpfs).
+[Docker documentation](https://docs.docker.com/reference/cli/docker/container/run/#tmpfs).
 
 For example, to mount the data directory for the official MySQL container in RAM,
 configure the `config.toml`:
@@ -415,7 +435,7 @@ For more information about using different services see:
 
 ### How GitLab Runner performs the services health check
 
-> [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/4079) multiple port checks in GitLab 16.0.
+> - [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/4079) multiple port checks in GitLab 16.0.
 
 After the service starts, GitLab Runner waits for the service to
 respond. The Docker executor tries to open a TCP connection to the
@@ -463,7 +483,7 @@ By default, the Docker executor stores builds and caches in the following direct
 
 ## Clear the Docker cache
 
-> Introduced in GitLab Runner 13.9, [all created runner resources cleaned up](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/2310).
+> - Introduced in GitLab Runner 13.9, [all created runner resources cleaned up](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/2310).
 
 Use [`clear-docker-cache`](https://gitlab.com/gitlab-org/gitlab-runner/blob/main/packaging/root/usr/share/gitlab-runner/clear-docker-cache) to remove unused containers and volumes created by the runner.
 
@@ -490,20 +510,20 @@ To clear Docker build images:
 
 1. Confirm what disk space can be reclaimed:
 
-    ```shell
-    clear-docker-cache space
+   ```shell
+   clear-docker-cache space
 
-    Show docker disk usage
-    ----------------------
+   Show docker disk usage
+   ----------------------
 
-    TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE
-    Images          14        9         1.306GB   545.8MB (41%)
-    Containers      19        18        115kB     0B (0%)
-    Local Volumes   0         0         0B        0B
-    Build Cache     0         0         0B        0B
-    ```
+   TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE
+   Images          14        9         1.306GB   545.8MB (41%)
+   Containers      19        18        115kB     0B (0%)
+   Local Volumes   0         0         0B        0B
+   Build Cache     0         0         0B        0B
+   ```
 
-1. To remove all unused containers, networks, images (dangling and unreferenced), and untagged volumes, run [`docker system prune`](https://docs.docker.com/engine/reference/commandline/system_prune/).
+1. To remove all unused containers, networks, images (dangling and unreferenced), and untagged volumes, run [`docker system prune`](https://docs.docker.com/reference/cli/docker/system/prune/).
 
 ## Persistent storage
 
@@ -626,7 +646,7 @@ By default the Docker executor doesn't override the [`ENTRYPOINT` of a Docker im
 
 To ensure a job can run, its Docker image must:
 
-- Provide `sh` or `bash`
+- Provide `sh` or `bash` and `grep`
 - Define an `ENTRYPOINT` that starts a shell when passed `sh`/`bash` as argument
 
 The Docker Executor runs the job's container with an equivalent of the following command:
@@ -645,7 +665,7 @@ image:
   entrypoint: [""]
 ```
 
-For more information, see [Override the Entrypoint of an image](https://docs.gitlab.com/ee/ci/docker/using_docker_images.html#override-the-entrypoint-of-an-image) and [How CMD and ENTRYPOINT interact in Docker](https://docs.docker.com/engine/reference/builder/#understand-how-cmd-and-entrypoint-interact).
+For more information, see [Override the Entrypoint of an image](https://docs.gitlab.com/ee/ci/docker/using_docker_images.html#override-the-entrypoint-of-an-image) and [How CMD and ENTRYPOINT interact in Docker](https://docs.docker.com/reference/dockerfile/#understand-how-cmd-and-entrypoint-interact).
 
 ### Job script as ENTRYPOINT
 
@@ -704,7 +724,7 @@ the build environment of the runner.
 
 ## Use Podman to run Docker commands
 
-> [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/27119) in GitLab 15.3.
+> - [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/27119) in GitLab 15.3.
 
 If you have GitLab Runner installed on Linux, your jobs can use Podman to replace Docker as
 the container runtime in the Docker executor.
@@ -721,7 +741,7 @@ Prerequisites:
 1. On your Linux host, install GitLab Runner. If you installed GitLab Runner
    by using your system's package manager, it automatically creates a `gitlab-runner` user.
 1. Sign in as the user that will run GitLab Runner. You must do so in a way that
-   doesn't go around [`pam_systemd`](https://www.freedesktop.org/software/systemd/man/pam_systemd.html).
+   doesn't go around [`pam_systemd`](https://www.freedesktop.org/software/systemd/man/latest/pam_systemd.html).
    You can use SSH with the correct user. This ensures you can run `systemctl` as this user.
 1. Make sure that your system fulfills the prerequisites for
    [a rootless Podman setup](https://github.com/containers/podman/blob/main/docs/tutorials/rootless_tutorial.md).
@@ -747,7 +767,7 @@ Prerequisites:
    sudo loginctl enable-linger gitlab-runner
    ```
 
-1. Edit the GitLab Runner `config.toml` file and add the socket value to the host entry in the `[[runners.docker]]` section.
+1. Edit the GitLab Runner `config.toml` file and add the socket value to the host entry in the `[runners.docker]` section.
    For example:
 
    ```toml
@@ -930,12 +950,12 @@ Set the `never` policy in the `config.toml`:
   executor = "docker"
   [runners.docker]
     (...)
-    pull_policy = "if-not-present"
+    pull_policy = "never"
 ```
 
 ### Set multiple pull policies
 
-> [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/26558) in GitLab Runner 13.8.
+> - [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/26558) in GitLab Runner 13.8.
 
 You can list multiple pull policies to execute if a pull fails. The runner processes pull policies
 in the order listed until a pull attempt is successful or the list is exhausted. For example, if a
@@ -958,7 +978,7 @@ To set multiple pull policies, add them as a list in the `config.toml`:
 
 ### Allow Docker pull policies
 
-> [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/26753) in GitLab 15.1.
+> - [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/26753) in GitLab 15.1.
 
 In the `.gitlab-ci.yml` file, you can specify a pull policy. This policy determines how a CI/CD job
 fetches images.
@@ -976,7 +996,7 @@ For example, to allow only the `always` and `if-not-present` pull policies, add 
     allowed_pull_policies = ["always", "if-not-present"]
 ```
 
-- If you don't specify `allowed_pull_policies`, the default is the value in the `pull_policy` keyword.
+- If you don't specify `allowed_pull_policies`, the list matches the values specified in the `pull_policy` keyword.
 - If you don't specify `pull_policy`, the default is `always`.
 - The existing [`pull_policy` keyword](../executors/docker.md#configure-how-runners-pull-images) must not
   include a pull policy that is not specified in `allowed_pull_policies`. If it does, the job returns an error.
@@ -1009,7 +1029,7 @@ but only takes effect if specifically the Docker pull fails initially.
 
 ## Use Windows containers
 
-> [Introduced](https://gitlab.com/groups/gitlab-org/-/epics/535) in GitLab Runner 11.11.
+> - [Introduced](https://gitlab.com/groups/gitlab-org/-/epics/535) in GitLab Runner 11.11.
 
 To use Windows containers with the Docker executor, note the following
 information about limitations, supported Windows versions, and
@@ -1017,7 +1037,7 @@ configuring a Windows Docker executor.
 
 ### Nanoserver support
 
-> [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/2492) in GitLab Runner 13.6.
+> - [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/2492) in GitLab Runner 13.6.
 
 With the support for PowerShell Core introduced in the Windows helper image, it is now possible to leverage
 the `nanoserver` variants for the helper image.

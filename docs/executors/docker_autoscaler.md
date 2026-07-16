@@ -4,10 +4,14 @@ group: Runner
 info: To determine the technical writer assigned to the Stage/Group associated with this page, see https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
 ---
 
-# Docker Autoscaler executor (BETA)
+# Docker Autoscaler executor
 
-> - Introduced in GitLab Runner 15.11.0 as an [Experiment](https://docs.gitlab.com/ee/policy/alpha-beta-support.html).
-> - [Changed](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/29404) to [Beta](https://docs.gitlab.com/ee/policy/alpha-beta-support.html) in GitLab Runner 16.6.
+> - Introduced in GitLab Runner 15.11.0 as an [experiment](https://docs.gitlab.com/ee/policy/experiment-beta-support.html#experiment).
+> - [Changed](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/29404) to [beta](https://docs.gitlab.com/ee/policy/experiment-beta-support.html#beta) in GitLab Runner 16.6.
+> - [Generally available](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/29221) in GitLab Runner 17.1.
+
+Before you use the Docker Autoscaler executor, see the [feedback issue](https://gitlab.com/gitlab-org/gitlab/-/issues/408131) about
+GitLab Runner autoscaling for a list of known issues.
 
 The Docker Autoscaler executor is an autoscale-enabled Docker executor that creates instances on-demand to
 accommodate the jobs that the runner manager processes. It wraps the [Docker executor](docker.md) so that all
@@ -15,22 +19,11 @@ Docker executor options and features are supported.
 
 The Docker Autoscaler uses [fleeting plugins](https://gitlab.com/gitlab-org/fleeting/fleeting) to autoscale.
 _Fleeting_ is an abstraction for a group of autoscaled instances, which uses plugins that support cloud providers,
-like Google Cloud Platform (GCP), AWS, and Azure.
+like Google Cloud, AWS, and Azure.
 
 ## Install a fleeting plugin
 
-To enable autoscaling for your target platform, install a fleeting plugin. You can install
-the AWS, GCP, or Azure fleeting plugin. The AWS plugin is in [Beta](https://docs.gitlab.com/ee/policy/alpha-beta-support.html). The GCP and Azure plugins are [Experiments](https://docs.gitlab.com/ee/policy/alpha-beta-support.html).
-
-For other official plugins developed by GitLab, see the [fleeting project](https://gitlab.com/gitlab-org/fleeting).
-
-To install the plugin:
-
-1. Install the binary for your host platform:
-   - [AWS fleeting plugin](https://gitlab.com/gitlab-org/fleeting/fleeting-plugin-aws/-/releases)
-   - [GCP fleeting plugin](https://gitlab.com/gitlab-org/fleeting/fleeting-plugin-googlecompute/-/releases)
-   - [Azure fleeting plugin](https://gitlab.com/gitlab-org/fleeting/fleeting-plugin-azure/-/releases)
-1. Ensure plugin binaries are discoverable through the `PATH` environment variable.
+To install a plugin for your target platform, see [Install the fleeting plugin](../fleet_scaling/fleeting.md#install-a-fleeting-plugin).
 
 ## Configure Docker Autoscaler
 
@@ -51,7 +44,7 @@ Prerequisites:
 
 - An AMI with [Docker Engine](https://docs.docker.com/engine/) installed. To enable Runner Manager's access to the Docker socket on the AMI, the user must be part of the `docker` group.
 - An AWS Autoscaling group. For the scaling policy use "none", as Runner handles the scaling.
-- An IAM Policy with the [correct permissions](https://gitlab.com/gitlab-org/fleeting/fleeting-plugin-aws#recommended-iam-policy)
+- An IAM Policy with the [correct permissions](https://gitlab.com/gitlab-org/fleeting/plugins/aws#recommended-iam-policy)
 
 This configuration supports:
 
@@ -89,7 +82,10 @@ concurrent = 10
 
   # Autoscaler config
   [runners.autoscaler]
-    plugin = "fleeting-plugin-aws"
+    plugin = "aws" # in GitLab 16.11 and later, ensure you run `gitlab-runner fleeting install` to automatically install the plugin
+
+    # in GitLab 16.10 and earlier, manually install the plugin and use:
+    # plugin = "fleeting-plugin-aws"
 
     capacity_per_instance = 1
     max_use_count = 1
@@ -110,14 +106,18 @@ concurrent = 10
       idle_time = "20m0s"
 ```
 
-### Example: GCP instance group for 1 job per instance
+### Example: Google Cloud instance group for 1 job per instance
 
 Prerequisites:
 
 - A VM image with [Docker Engine](https://docs.docker.com/engine/) installed, such as [COS](https://cloud.google.com/container-optimized-os/docs).
-- A GCP instance group. For **Autoscaling mode**, select **Do not autoscale**. The runner handles autoscaling, not
-the GCP instance group.
-- An IAM Policy with the [correct permissions](https://gitlab.com/gitlab-org/fleeting/fleeting-plugin-googlecompute#recommended-iam-policy).
+- A Google Cloud instance group. For **Autoscaling mode**, select **Do not autoscale**. The runner handles autoscaling, not
+the Google Cloud instance group.
+- An IAM policy with the [correct permissions](https://gitlab.com/gitlab-org/fleeting/plugins/googlecloud#required-permissions).
+  If you're deploying your runner in a GKE cluster, you can add an IAM binding
+  between the Kubernetes service account and the GCP service account.
+  You can add this binding with the `iam.workloadIdentityUser` role to authenticate
+  to GCP instead of using a key file with `credentials_file`.
 
 This configuration supports:
 
@@ -155,14 +155,17 @@ concurrent = 10
 
   # Autoscaler config
   [runners.autoscaler]
-    plugin = "fleeting-plugin-googlecompute"
+    plugin = "googlecloud" # for >= 16.11, ensure you run `gitlab-runner fleeting install` to automatically install the plugin
+
+    # for versions < 17.0, manually install the plugin and use:
+    # plugin = "fleeting-plugin-googlecompute"
 
     capacity_per_instance = 1
     max_use_count = 1
     max_instances = 10
 
     [runners.autoscaler.plugin_config] # plugin specific configuration (see plugin documentation)
-      name             = "my-docker-instance-group" # GCP Instance Group name
+      name             = "my-docker-instance-group" # Google Cloud Instance Group name
       project          = "my-gcp-project"
       zone             = "europe-west1"
       credentials_file = "/home/user/.config/gcloud/application_default_credentials.json" # optional, default is '~/.config/gcloud/application_default_credentials.json'
@@ -219,7 +222,10 @@ concurrent = 10
 
   # Autoscaler config
   [runners.autoscaler]
-    plugin = "fleeting-plugin-azure"
+    plugin = "azure" # for >= 16.11, ensure you run `gitlab-runner fleeting install` to automatically install the plugin
+
+    # for versions < 17.0, manually install the plugin and use:
+    # plugin = "fleeting-plugin-azure"
 
     capacity_per_instance = 1
     max_use_count = 1

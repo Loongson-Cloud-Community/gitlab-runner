@@ -15,12 +15,12 @@ type testAdapter struct {
 	useGoCloud bool
 }
 
-func (t *testAdapter) GetDownloadURL(ctx context.Context) *url.URL {
-	return t.getURL("download")
+func (t *testAdapter) GetDownloadURL(ctx context.Context) cache.PresignedURL {
+	return cache.PresignedURL{URL: t.getURL("download")}
 }
 
-func (t *testAdapter) GetUploadURL(ctx context.Context) *url.URL {
-	return t.getURL("upload")
+func (t *testAdapter) GetUploadURL(ctx context.Context) cache.PresignedURL {
+	return cache.PresignedURL{URL: t.getURL("upload"), Headers: t.GetUploadHeaders()}
 }
 
 func (t *testAdapter) GetUploadHeaders() http.Header {
@@ -39,11 +39,11 @@ func (t *testAdapter) GetGoCloudURL(ctx context.Context) *url.URL {
 	return nil
 }
 
-func (t *testAdapter) GetUploadEnv() map[string]string {
+func (t *testAdapter) GetUploadEnv(_ context.Context) (map[string]string, error) {
 	return map[string]string{
 		"FIRST_VAR":  "123",
 		"SECOND_VAR": "456",
-	}
+	}, nil
 }
 
 func (t *testAdapter) getURL(operation string) *url.URL {

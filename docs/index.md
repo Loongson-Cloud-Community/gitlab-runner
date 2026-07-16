@@ -4,20 +4,27 @@ group: Runner
 info: To determine the technical writer assigned to the Stage/Group associated with this page, see https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
 ---
 
-# GitLab Runner **(FREE ALL)**
+# GitLab Runner
+
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** GitLab.com, Self-managed
 
 GitLab Runner is an application that works with GitLab CI/CD to run jobs in a pipeline.
 
-## Use GitLab.com SaaS runners
+## Use GitLab-hosted runners
 
-If you use GitLab.com, you can run your CI/CD jobs on [SaaS runners](https://docs.gitlab.com/ee/ci/runners/index.html)
-hosted by GitLab.
+If you use GitLab.com or GitLab Dedicated, you can run your CI/CD jobs on [GitLab-hosted runners](https://docs.gitlab.com/ee/ci/runners/index.html).
 These runners are managed by GitLab and fully integrated with GitLab.com.
 By default these runners are enabled for all projects.
-You can [disable the runners](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#disable-shared-runners) if you have
+You can [disable the runners](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#disable-instance-runners) if you have
 the Owner role for the project.
 
-## Use self-managed runners **(FREE SELF)**
+## Use self-managed runners
+
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** Self-managed
 
 Alternatively, you can install GitLab Runner and register your own runners on GitLab.com or
 on your own instance. To use self-managed runners, you [install](install/index.md) GitLab Runner on infrastructure
@@ -88,7 +95,7 @@ should have access to it, or if you want to limit it to a specific GitLab group 
 
 There are three types of runners, based on who you want to have access:
 
-- [Shared runners](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#shared-runners) are for use by all projects
+- [Instance runners](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#instance-runners) are for use by all projects
 - [Group runners](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#group-runners) are for all projects and subgroups in a group
 - [Project runners](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#project-runners) are for individual projects
 
@@ -189,10 +196,14 @@ sequenceDiagram
 This glossary provides definitions for terms related to GitLab Runner.
 
 - **GitLab Runner**: The application that you install that executes GitLab CI jobs on a target computing platform.
-- **runner**: The agent that runs the code on the host platform and displays in the UI. If a runner is registered with the same token,
-  the runner could represent a collection of runners and runner managers.
-- **runner manager**: A type of runner that can create multiple runners for autoscaling. Specific to the type of executor used.
-- **runner worker**: The process created by the runner on the host computing platform to run jobs.
+- **runner configuration**: A single `[[runner]]` entry in the `config.toml` that displays as a **runner** in the UI.
+- **runner manager**: The process that reads the `config.toml` and runs all the runner configurations concurrently.
+- **runner**: The process that executes the job on a selected machine.
+  Depending on the type of executor, this machine could be local to the runner manager (`shell` or `docker` executor) or a remote machine created by an autoscaler (`docker-autoscaler` or `kubernetes`).
+- **machine**: A virtual machine (VM) or pod that the runner operates in.
+  GitLab Runner automatically generates a unique, persistent machine ID so that when multiple machines are given the same runner configuration, jobs can be routed separately but the runner configurations are grouped in the UI.
+
+See also the official [GitLab Word List](https://docs.gitlab.com/ee/development/documentation/styleguide/word_list.html#gitlab-runner) and the GitLab Architecture entry for [GitLab Runner](https://docs.gitlab.com/ee/development/architecture.html#gitlab-runner).
 
 ## Troubleshooting
 

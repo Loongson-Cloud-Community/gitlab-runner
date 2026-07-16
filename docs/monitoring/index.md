@@ -1,16 +1,21 @@
 ---
 stage: Verify
 group: Runner
+description: Prometheus metrics.
 info: To determine the technical writer assigned to the Stage/Group associated with this page, see https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
 ---
 
-# GitLab Runner monitoring **(FREE ALL)**
+# Monitor GitLab Runner usage
+
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** GitLab.com, Self-managed
 
 GitLab Runner can be monitored using [Prometheus](https://prometheus.io).
 
 ## Embedded Prometheus metrics
 
-> The embedded HTTP Statistics Server with Prometheus metrics was introduced in GitLab Runner 1.8.0.
+> - The embedded HTTP Statistics Server with Prometheus metrics was introduced in GitLab Runner 1.8.0.
 
 GitLab Runner is instrumented with native Prometheus
 metrics, which can be exposed via an embedded HTTP server on the `/metrics`
@@ -64,11 +69,12 @@ $ curl -s "http://localhost:9252/metrics" | grep -E "# HELP"
 ...
 ```
 
-For a complete list of available metrics see [Monitoring runners](../fleet_scaling/index.md#monitoring-runners).
+The list includes [Go-specific process metrics](https://github.com/prometheus/client_golang/blob/v1.19.0/prometheus/go_collector.go).
+For a list of available metrics that do not include Go-specific processes, see [Monitoring runners](../fleet_scaling/index.md#monitoring-runners).
 
 ## `pprof` HTTP endpoints
 
-> `pprof` integration was introduced in GitLab Runner 1.9.0.
+> - `pprof` integration was introduced in GitLab Runner 1.9.0.
 
 While having metrics about the internal state of the GitLab Runner process is useful,
 we've found that in some cases it would be good to check what is happening

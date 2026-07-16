@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,22 +23,26 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/docker/go-units"
+	"github.com/minio/minio-go/v7/pkg/s3utils"
 	"github.com/sirupsen/logrus"
+
 	api "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
+	"gitlab.com/gitlab-org/gitlab-runner/common/config/runner"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/docker"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/process"
-	"gitlab.com/gitlab-org/gitlab-runner/helpers/ssh"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/timeperiod"
 	"gitlab.com/gitlab-org/gitlab-runner/referees"
 )
 
-type DockerPullPolicy string
-type DockerSysCtls map[string]string
+type (
+	DockerPullPolicy string
+	DockerSysCtls    map[string]string
+)
 
 type KubernetesHookHandlerType string
 
@@ -53,6 +59,8 @@ const (
 	GenerateArtifactsMetadataVariable = "RUNNER_GENERATE_ARTIFACTS_METADATA"
 
 	UnknownSystemID = "unknown"
+
+	DefaultConnectionMaxAge = 15 * time.Minute
 )
 
 var (
@@ -128,6 +136,26 @@ func (c DockerConfig) GetAllowedPullPolicies() ([]DockerPullPolicy, error) {
 	return policies, nil
 }
 
+func (c DockerConfig) IsUserAllowed(user string) bool {
+	// default image user is allowed.
+	if user == "" {
+		return true
+	}
+
+	// if neither a user nor allowed-users have been specified in the runner config, any user is allowed.
+	if len(c.AllowedUsers) == 0 && c.User == "" {
+		return true
+	}
+
+	// if allowed-users was not configured, it defaults to the single user configured in the runner.
+	allowedUsers := c.AllowedUsers
+	if len(allowedUsers) == 0 {
+		allowedUsers = []string{c.User}
+	}
+
+	return slices.Contains(allowedUsers, user)
+}
+
 func (c KubernetesConfig) GetAllowedPullPolicies() ([]api.PullPolicy, error) {
 	if len(c.AllowedPullPolicies) == 0 {
 		return c.GetPullPolicies()
@@ -176,7 +204,9 @@ type DockerConfig struct {
 	Memory                     string             `toml:"memory,omitempty" json:"memory" long:"memory" env:"DOCKER_MEMORY" description:"Memory limit (format: <number>[<unit>]). Unit can be one of b, k, m, or g. Minimum is 4M."`
 	MemorySwap                 string             `toml:"memory_swap,omitempty" json:"memory_swap" long:"memory-swap" env:"DOCKER_MEMORY_SWAP" description:"Total memory limit (memory + swap, format: <number>[<unit>]). Unit can be one of b, k, m, or g."`
 	MemoryReservation          string             `toml:"memory_reservation,omitempty" json:"memory_reservation" long:"memory-reservation" env:"DOCKER_MEMORY_RESERVATION" description:"Memory soft limit (format: <number>[<unit>]). Unit can be one of b, k, m, or g."`
+	CgroupParent               string             `toml:"cgroup_parent,omitempty" json:"cgroup_parent" long:"cgroup-parent" env:"DOCKER_CGROUP_PARENT" description:"String value containing the cgroup parent to use"`
 	CPUSetCPUs                 string             `toml:"cpuset_cpus,omitempty" json:"cpuset_cpus" long:"cpuset-cpus" env:"DOCKER_CPUSET_CPUS" description:"String value containing the cgroups CpusetCpus to use"`
+	CPUSetMems                 string             `toml:"cpuset_mems,omitempty" json:"cpuset_mems" long:"cpuset-mems" env:"DOCKER_CPUSET_MEMS" description:"String value containing the cgroups CpusetMems to use"`
 	CPUS                       string             `toml:"cpus,omitempty" json:"cpus" long:"cpus" env:"DOCKER_CPUS" description:"Number of CPUs"`
 	CPUShares                  int64              `toml:"cpu_shares,omitzero" json:"cpu_shares" long:"cpu-shares" env:"DOCKER_CPU_SHARES" description:"Number of CPU shares"`
 	DNS                        []string           `toml:"dns,omitempty" json:"dns,omitempty" long:"dns" env:"DOCKER_DNS" description:"A list of DNS servers for the container to use"`
@@ -185,6 +215,7 @@ type DockerConfig struct {
 	ServicesPrivileged         *bool              `toml:"services_privileged,omitempty" json:"services_privileged,omitempty" long:"services_privileged" env:"DOCKER_SERVICES_PRIVILEGED" description:"When set this will give or remove extended privileges to container services"`
 	DisableEntrypointOverwrite bool               `toml:"disable_entrypoint_overwrite,omitzero" json:"disable_entrypoint_overwrite" long:"disable-entrypoint-overwrite" env:"DOCKER_DISABLE_ENTRYPOINT_OVERWRITE" description:"Disable the possibility for a container to overwrite the default image entrypoint"`
 	User                       string             `toml:"user,omitempty" json:"user" long:"user" env:"DOCKER_USER" description:"Run all commands in the container as the specified user."`
+	AllowedUsers               []string           `toml:"allowed_users,omitempty" json:"allowed_users,omitempty" long:"allowed_users" env:"DOCKER_ALLOWED_USERS" description:"List of allowed users under which to run commands in the build container."`
 	GroupAdd                   []string           `toml:"group_add" json:"group_add,omitempty" long:"group-add" env:"DOCKER_GROUP_ADD" description:"Add additional groups to join"`
 	UsernsMode                 string             `toml:"userns_mode,omitempty" json:"userns_mode" long:"userns" env:"DOCKER_USERNS_MODE" description:"User namespace to use"`
 	CapAdd                     []string           `toml:"cap_add" json:"cap_add,omitempty" long:"cap-add" env:"DOCKER_CAP_ADD" description:"Add Linux capabilities"`
@@ -208,6 +239,14 @@ type DockerConfig struct {
 	MacAddress                 string             `toml:"mac_address,omitempty" json:"mac_address" long:"mac-address" env:"DOCKER_MAC_ADDRESS" description:"Container MAC address (e.g., 92:d0:c6:0a:29:33)"`
 	Links                      []string           `toml:"links,omitempty" json:"links,omitempty" long:"links" env:"DOCKER_LINKS" description:"Add link to another container"`
 	Services                   []Service          `toml:"services,omitempty" json:"services,omitempty" description:"Add service that is started with container"`
+	ServicesLimit              *int               `toml:"services_limit,omitempty" json:"services_limit,omitempty" long:"services-limit" env:"DOCKER_SERVICES_LIMIT" description:"The maximum amount of services allowed"`
+	ServiceMemory              string             `toml:"service_memory,omitempty" json:"service_memory" long:"service-memory" env:"DOCKER_SERVICE_MEMORY" description:"Service memory limit (format: <number>[<unit>]). Unit can be one of b (if omitted), k, m, or g. Minimum is 4M."`
+	ServiceMemorySwap          string             `toml:"service_memory_swap,omitempty" json:"service_memory_swap" long:"service-memory-swap" env:"DOCKER_SERVICE_MEMORY_SWAP" description:"Service total memory limit (memory + swap, format: <number>[<unit>]). Unit can be one of b (if omitted), k, m, or g."`
+	ServiceMemoryReservation   string             `toml:"service_memory_reservation,omitempty" json:"service_memory_reservation" long:"service-memory-reservation" env:"DOCKER_SERVICE_MEMORY_RESERVATION" description:"Service memory soft limit (format: <number>[<unit>]). Unit can be one of b (if omitted), k, m, or g."`
+	ServiceCgroupParent        string             `toml:"service_cgroup_parent,omitempty" json:"service_cgroup_parent" long:"service-cgroup-parent" env:"DOCKER_SERVICE_CGROUP_PARENT" description:"String value containing the cgroup parent to use for service"`
+	ServiceCPUSetCPUs          string             `toml:"service_cpuset_cpus,omitempty" json:"service_cpuset_cpus" long:"service-cpuset-cpus" env:"DOCKER_SERVICE_CPUSET_CPUS" description:"String value containing the cgroups CpusetCpus to use for service"`
+	ServiceCPUS                string             `toml:"service_cpus,omitempty" json:"service_cpus" long:"service-cpus" env:"DOCKER_SERVICE_CPUS" description:"Number of CPUs for service"`
+	ServiceCPUShares           int64              `toml:"service_cpu_shares,omitzero" json:"service_cpu_shares" long:"service-cpu-shares" env:"DOCKER_SERVICE_CPU_SHARES" description:"Number of CPU shares for service"`
 	WaitForServicesTimeout     int                `toml:"wait_for_services_timeout,omitzero" json:"wait_for_services_timeout" long:"wait-for-services-timeout" env:"DOCKER_WAIT_FOR_SERVICES_TIMEOUT" description:"How long to wait for service startup"`
 	AllowedImages              []string           `toml:"allowed_images,omitempty" json:"allowed_images,omitempty" long:"allowed-images" env:"DOCKER_ALLOWED_IMAGES" description:"Image allowlist"`
 	AllowedPrivilegedImages    []string           `toml:"allowed_privileged_images,omitempty" json:"allowed_privileged_images,omitempty" long:"allowed-privileged-images" env:"DOCKER_ALLOWED_PRIVILEGED_IMAGES" description:"Privileged image allowlist"`
@@ -242,9 +281,16 @@ type AutoscalerConfig struct {
 	ConnectorConfig     ConnectorConfig          `toml:"connector_config,omitempty"`
 	Policy              []AutoscalerPolicyConfig `toml:"policy,omitempty" json:",omitempty"`
 
+	InstanceReadyCommand        string                  `toml:"instance_ready_command,omitempty" json:",omitempty"`
+	UpdateInterval              time.Duration           `toml:"update_interval,omitempty" json:",omitempty"`
+	UpdateIntervalWhenExpecting time.Duration           `toml:"update_interval_when_expecting,omitempty" json:",omitempty"`
+	ScaleThrottle               AutoscalerScaleThrottle `toml:"scale_throttle,omitempty" json:",omitempty"`
+
 	DeleteInstancesOnShutdown bool `toml:"delete_instances_on_shutdown,omitempty" json:",omitempty"`
 
 	VMIsolation VMIsolation `toml:"vm_isolation,omitempty"`
+
+	StateStorage AutoscalerStateStorage `toml:"state_storage,omitempty" json:",omitempty"`
 
 	// instance_operation_time_buckets was introduced some time ago, so we can't just delete it.
 	// Someone can already depend on that setting.
@@ -258,6 +304,18 @@ type AutoscalerConfig struct {
 	InstanceReadinessTimeBuckets []float64 `toml:"instance_readiness_time_buckets,omitempty" json:",omitempty"`
 
 	InstanceLifeDurationBuckets []float64 `toml:"instance_life_duration_buckets,omitempty" json:",omitempty"`
+}
+
+type AutoscalerStateStorage struct {
+	Enabled bool   `toml:"enabled,omitempty" json:",omitempty"`
+	Dir     string `toml:"dir,omitempty" json:",omitempty"`
+
+	KeepInstanceWithAcquisitions bool `toml:"keep_instance_with_acquisitions,omitempty" json:",omitempty"`
+}
+
+type AutoscalerScaleThrottle struct {
+	Limit int `toml:"limit,omitempty" json:",omitempty"`
+	Burst int `toml:"burst,omitempty" json:",omitempty"`
 }
 
 func (c AutoscalerConfig) GetInstanceCreationTimeBuckets() []float64 {
@@ -489,6 +547,12 @@ func (p KubernetesDNSPolicy) Get() (api.DNSPolicy, error) {
 	return "", fmt.Errorf("unsupported kubernetes-dns-policy: %q", p)
 }
 
+type KubernetesHostAliasesFlag []KubernetesHostAliases
+
+func (h *KubernetesHostAliasesFlag) UnmarshalFlag(value string) error {
+	return json.Unmarshal([]byte(value), h)
+}
+
 type KubernetesConfig struct {
 	Host                                              string                             `toml:"host" json:"host" long:"host" env:"KUBERNETES_HOST" description:"Optional Kubernetes master host URL (auto-discovery attempted if not specified)"`
 	CertFile                                          string                             `toml:"cert_file,omitempty" json:"cert_file" long:"cert-file" env:"KUBERNETES_CERT_FILE" description:"Optional Kubernetes master auth certificate"`
@@ -499,6 +563,7 @@ type KubernetesConfig struct {
 	Image                                             string                             `toml:"image" json:"image" long:"image" env:"KUBERNETES_IMAGE" description:"Default docker image to use for builds when none is specified"`
 	Namespace                                         string                             `toml:"namespace" json:"namespace" long:"namespace" env:"KUBERNETES_NAMESPACE" description:"Namespace to run Kubernetes jobs in"`
 	NamespaceOverwriteAllowed                         string                             `toml:"namespace_overwrite_allowed" json:"namespace_overwrite_allowed" long:"namespace_overwrite_allowed" env:"KUBERNETES_NAMESPACE_OVERWRITE_ALLOWED" description:"Regex to validate 'KUBERNETES_NAMESPACE_OVERWRITE' value"`
+	NamespacePerJob                                   bool                               `toml:"namespace_per_job" json:"namespace_per_job" long:"namespace_per_job" env:"KUBERNETES_NAMESPACE_PER_JOB" description:"Use separate namespace for each job. If set, 'KUBERNETES_NAMESPACE' and 'KUBERNETES_NAMESPACE_OVERWRITE_ALLOWED' are ignored."`
 	Privileged                                        *bool                              `toml:"privileged,omitzero" json:"privileged,omitempty" long:"privileged" env:"KUBERNETES_PRIVILEGED" description:"Run all containers with the privileged flag enabled"`
 	RuntimeClassName                                  *string                            `toml:"runtime_class_name,omitempty" json:"runtime_class_name,omitempty" long:"runtime-class-name" env:"KUBERNETES_RUNTIME_CLASS_NAME" description:"A Runtime Class to use for all created pods, errors if the feature is unsupported by the cluster"`
 	AllowPrivilegeEscalation                          *bool                              `toml:"allow_privilege_escalation,omitzero" json:"allow_privilege_escalation,omitempty" long:"allow-privilege-escalation" env:"KUBERNETES_ALLOW_PRIVILEGE_ESCALATION" description:"Run all containers with the security context allowPrivilegeEscalation flag enabled. When empty, it does not define the allowPrivilegeEscalation flag in the container SecurityContext and allows Kubernetes to use the default privilege escalation behavior."`
@@ -545,23 +610,28 @@ type KubernetesConfig struct {
 	NodeSelector                                      map[string]string                  `toml:"node_selector,omitempty" json:"node_selector,omitempty" long:"node-selector" env:"KUBERNETES_NODE_SELECTOR" description:"A toml table/json object of key:value. Value is expected to be a string. When set this will create pods on k8s nodes that match all the key:value pairs. Only one selector is supported through environment variable configuration."`
 	NodeSelectorOverwriteAllowed                      string                             `toml:"node_selector_overwrite_allowed" json:"node_selector_overwrite_allowed" long:"node_selector_overwrite_allowed" env:"KUBERNETES_NODE_SELECTOR_OVERWRITE_ALLOWED" description:"Regex to validate 'KUBERNETES_NODE_SELECTOR_*' values"`
 	NodeTolerations                                   map[string]string                  `toml:"node_tolerations,omitempty" json:"node_tolerations,omitempty" long:"node-tolerations" env:"KUBERNETES_NODE_TOLERATIONS" description:"A toml table/json object of key=value:effect. Value and effect are expected to be strings. When set, pods will tolerate the given taints. Only one toleration is supported through environment variable configuration."`
+	NodeTolerationsOverwriteAllowed                   string                             `toml:"node_tolerations_overwrite_allowed" json:"node_tolerations_overwrite_allowed" long:"node_tolerations_overwrite_allowed" env:"KUBERNETES_NODE_TOLERATIONS_OVERWRITE_ALLOWED" description:"Regex to validate 'KUBERNETES_NODE_TOLERATIONS_*' values"`
 	Affinity                                          KubernetesAffinity                 `toml:"affinity,omitempty" json:"affinity" long:"affinity" description:"Kubernetes Affinity setting that is used to select the node that spawns a pod"`
 	ImagePullSecrets                                  []string                           `toml:"image_pull_secrets,omitempty" json:"image_pull_secrets,omitempty" long:"image-pull-secrets" env:"KUBERNETES_IMAGE_PULL_SECRETS" description:"A list of image pull secrets that are used for pulling docker image"`
+	UseServiceAccountImagePullSecrets                 bool                               `toml:"use_service_account_image_pull_secrets,omitempty" json:"use_service_account_image_pull_secrets" long:"use-service-account-image-pull-secrets" env:"KUBERNETES_USE_SERVICE_ACCOUNT_IMAGE_PULL_SECRETS" description:"Do not provide any image pull secrets to the Pod created, so the secrets from the ServiceAccount can be used"`
 	HelperImage                                       string                             `toml:"helper_image,omitempty" json:"helper_image" long:"helper-image" env:"KUBERNETES_HELPER_IMAGE" description:"[ADVANCED] Override the default helper image used to clone repos and upload artifacts"`
 	HelperImageFlavor                                 string                             `toml:"helper_image_flavor,omitempty" json:"helper_image_flavor" long:"helper-image-flavor" env:"KUBERNETES_HELPER_IMAGE_FLAVOR" description:"Set helper image flavor (alpine, ubuntu), defaults to alpine"`
 	HelperImageAutosetArchAndOS                       bool                               `toml:"helper_image_autoset_arch_and_os,omitempty" json:"helper_image_autoset_arch_and_os" long:"helper-image-autoset-arch-and-os" env:"KUBERNETES_HELPER_IMAGE_AUTOSET_ARCH_AND_OS" description:"When set, it uses the underlying OS to set the Helper Image ARCH and OS"`
-	TerminationGracePeriodSeconds                     *int64                             `toml:"terminationGracePeriodSeconds,omitzero" json:"terminationGracePeriodSeconds,omitempty" long:"terminationGracePeriodSeconds" env:"KUBERNETES_TERMINATIONGRACEPERIODSECONDS" description:"Duration after the processes running in the pod are sent a termination signal and the time when the processes are forcibly halted with a kill signal.DEPRECATED: use KUBERNETES_POD_TERMINATION_GRACE_PERIOD_SECONDS and KUBERNETES_CLEANUP_GRACE_PERIOD_SECONDS instead."`
 	PodTerminationGracePeriodSeconds                  *int64                             `toml:"pod_termination_grace_period_seconds,omitzero" json:"pod_termination_grace_period_seconds,omitempty" long:"pod_termination_grace_period_seconds" env:"KUBERNETES_POD_TERMINATION_GRACE_PERIOD_SECONDS" description:"Pod-level setting which determines the duration in seconds which the pod has to terminate gracefully. After this, the processes are forcibly halted with a kill signal. Ignored if KUBERNETES_TERMINATIONGRACEPERIODSECONDS is specified."`
-	CleanupGracePeriodSeconds                         *int64                             `toml:"cleanup_grace_period_seconds,omitzero" json:"cleanup_grace_period_seconds,omitempty" long:"cleanup_grace_period_seconds" env:"KUBERNETES_CLEANUP_GRACE_PERIOD_SECONDS" description:"When cleaning up a pod on completion of a job, the duration in seconds which the pod has to terminate gracefully. After this, the processes are forcibly halted with a kill signal. Ignored if KUBERNETES_TERMINATIONGRACEPERIODSECONDS is specified."`
+	CleanupGracePeriodSeconds                         *int64                             `toml:"cleanup_grace_period_seconds" json:"cleanup_grace_period_seconds,omitempty" long:"cleanup_grace_period_seconds" env:"KUBERNETES_CLEANUP_GRACE_PERIOD_SECONDS" description:"When cleaning up a pod on completion of a job, the duration in seconds which the pod has to terminate gracefully. After this, the processes are forcibly halted with a kill signal. Ignored if KUBERNETES_TERMINATIONGRACEPERIODSECONDS is specified."`
 	CleanupResourcesTimeout                           *time.Duration                     `toml:"cleanup_resources_timeout,omitzero" json:"cleanup_resources_timeout,omitempty" long:"cleanup_resources_timeout" env:"KUBERNETES_CLEANUP_RESOURCES_TIMEOUT" description:"The total amount of time for Kubernetes resources to be cleaned up after the job completes. Supported syntax: '1h30m', '300s', '10m'. Default is 5 minutes ('5m')."`
 	PollInterval                                      int                                `toml:"poll_interval,omitzero" json:"poll_interval" long:"poll-interval" env:"KUBERNETES_POLL_INTERVAL" description:"How frequently, in seconds, the runner will poll the Kubernetes pod it has just created to check its status"`
 	PollTimeout                                       int                                `toml:"poll_timeout,omitzero" json:"poll_timeout" long:"poll-timeout" env:"KUBERNETES_POLL_TIMEOUT" description:"The total amount of time, in seconds, that needs to pass before the runner will timeout attempting to connect to the pod it has just created (useful for queueing more builds that the cluster can handle at a time)"`
 	ResourceAvailabilityCheckMaxAttempts              int                                `toml:"resource_availability_check_max_attempts,omitzero" json:"resource_availability_check_max_attempts" long:"resource-availability-check-max-attempts" env:"KUBERNETES_RESOURCE_AVAILABILITY_CHECK_MAX_ATTEMPTS" default:"5" description:"The maximum number of attempts to check if a resource (service account and/or pull secret) set is available before giving up. There is 5 seconds interval between each attempt"`
+	RequestRetryLimit                                 RequestRetryLimit                  `toml:"retry_limit,omitzero" json:"retry_limit" long:"retry-limit" env:"KUBERNETES_REQUEST_RETRY_LIMIT" default:"5" description:"The maximum number of attempts to communicate with Kubernetes API. The retry interval between each attempt is based on a backoff algorithm starting at 500 ms"`
+	RequestRetryBackoffMax                            RequestRetryBackoffMax             `toml:"retry_backoff_max,omitzero" json:"retry_backoff_max" long:"retry-backoff-max" env:"KUBERNETES_REQUEST_RETRY_BACKOFF_MAX" default:"2000" description:"The max backoff interval value in milliseconds that can be reached for retry attempts to communicate with Kubernetes API"`
+	RequestRetryLimits                                RequestRetryLimits                 `toml:"retry_limits" json:"retry_limits,omitempty" long:"retry-limits" env:"KUBERNETES_RETRY_LIMITS" description:"How many times each request error is to be retried"`
 	PodLabels                                         map[string]string                  `toml:"pod_labels,omitempty" json:"pod_labels,omitempty" long:"pod-labels" description:"A toml table/json object of key-value. Value is expected to be a string. When set, this will create pods with the given pod labels. Environment variables will be substituted for values here."`
 	PodLabelsOverwriteAllowed                         string                             `toml:"pod_labels_overwrite_allowed" json:"pod_labels_overwrite_allowed" long:"pod_labels_overwrite_allowed" env:"KUBERNETES_POD_LABELS_OVERWRITE_ALLOWED" description:"Regex to validate 'KUBERNETES_POD_LABELS_*' values"`
 	SchedulerName                                     string                             `toml:"scheduler_name,omitempty" json:"scheduler_name" long:"scheduler-name" env:"KUBERNETES_SCHEDULER_NAME" description:"Pods will be scheduled using this scheduler, if it exists"`
 	ServiceAccount                                    string                             `toml:"service_account,omitempty" json:"service_account" long:"service-account" env:"KUBERNETES_SERVICE_ACCOUNT" description:"Executor pods will use this Service Account to talk to kubernetes API"`
 	ServiceAccountOverwriteAllowed                    string                             `toml:"service_account_overwrite_allowed" json:"service_account_overwrite_allowed" long:"service_account_overwrite_allowed" env:"KUBERNETES_SERVICE_ACCOUNT_OVERWRITE_ALLOWED" description:"Regex to validate 'KUBERNETES_SERVICE_ACCOUNT' value"`
+	AutomountServiceAccountToken                      *bool                              `toml:"automount_service_account_token,omitzero" json:"automount_service_account_token,omitempty" long:"automount-service-account-token" env:"KUBERNETES_AUTOMOUNT_SERVICE_ACCOUNT_TOKEN" description:"Boolean to control the automount of the service account token in the build pod."`
 	PodAnnotations                                    map[string]string                  `toml:"pod_annotations,omitempty" json:"pod_annotations,omitempty" long:"pod-annotations" description:"A toml table/json object of key-value. Value is expected to be a string. When set, this will create pods with the given annotations. Can be overwritten in build with KUBERNETES_POD_ANNOTATION_* variables"`
 	PodAnnotationsOverwriteAllowed                    string                             `toml:"pod_annotations_overwrite_allowed" json:"pod_annotations_overwrite_allowed" long:"pod_annotations_overwrite_allowed" env:"KUBERNETES_POD_ANNOTATIONS_OVERWRITE_ALLOWED" description:"Regex to validate 'KUBERNETES_POD_ANNOTATIONS_*' values"`
 	PodSecurityContext                                KubernetesPodSecurityContext       `toml:"pod_security_context,omitempty" namespace:"pod-security-context" description:"A security context attached to each build pod"`
@@ -570,7 +640,7 @@ type KubernetesConfig struct {
 	HelperContainerSecurityContext                    KubernetesContainerSecurityContext `toml:"helper_container_security_context,omitempty" namespace:"helper_container_security_context" description:"A security context attached to the helper container inside the build pod"`
 	ServiceContainerSecurityContext                   KubernetesContainerSecurityContext `toml:"service_container_security_context,omitempty" namespace:"service_container_security_context" description:"A security context attached to the service containers inside the build pod"`
 	Volumes                                           KubernetesVolumes                  `toml:"volumes"`
-	HostAliases                                       []KubernetesHostAliases            `toml:"host_aliases,omitempty" json:"host_aliases,omitempty" long:"host_aliases" description:"Add a custom host-to-IP mapping"`
+	HostAliases                                       KubernetesHostAliasesFlag          `toml:"host_aliases,omitempty" json:"host_aliases,omitempty" long:"host_aliases" description:"Add a custom host-to-IP mapping"`
 	Services                                          []Service                          `toml:"services,omitempty" json:"services,omitempty" description:"Add service that is started with container"`
 	CapAdd                                            []string                           `toml:"cap_add" json:"cap_add,omitempty" long:"cap-add" env:"KUBERNETES_CAP_ADD" description:"Add Linux capabilities"`
 	CapDrop                                           []string                           `toml:"cap_drop" json:"cap_drop,omitempty" long:"cap-drop" env:"KUBERNETES_CAP_DROP" description:"Drop Linux capabilities"`
@@ -579,6 +649,33 @@ type KubernetesConfig struct {
 	ContainerLifecycle                                KubernetesContainerLifecyle        `toml:"container_lifecycle,omitempty" json:"container_lifecycle,omitempty" description:"Actions that the management system should take in response to container lifecycle events"`
 	PriorityClassName                                 string                             `toml:"priority_class_name,omitempty" json:"priority_class_name" long:"priority_class_name" env:"KUBERNETES_PRIORITY_CLASS_NAME" description:"If set, the Kubernetes Priority Class to be set to the Pods"`
 	PodSpec                                           []KubernetesPodSpec                `toml:"pod_spec" json:",omitempty"`
+	LogsBaseDir                                       string                             `toml:"logs_base_dir,omitempty" json:"logs_base_dir" long:"logs-base-dir" env:"KUBERNETES_LOGS_BASE_DIR" description:"Base directory for the path where build logs are stored. This directory is prepended to the final generated path. For example, <logs_base_dir>/logs-<project_id>-<job_id>."`
+	ScriptsBaseDir                                    string                             `toml:"scripts_base_dir,omitempty" json:"scripts_base_dir" long:"scripts-base-dir" env:"KUBERNETES_SCRIPTS_BASE_DIR" description:"Base directory for the path where build scripts are stored. This directory is prepended to the final generated path. For example, <scripts_base_dir>/scripts-<project_id>-<job_id>."`
+}
+
+type RequestRetryLimit int
+
+func (r RequestRetryLimit) Get() int {
+	if r > 0 {
+		return int(r)
+	}
+
+	return DefaultRequestRetryLimit
+}
+
+type RequestRetryLimits map[string]int
+
+type RequestRetryBackoffMax int
+
+func (r RequestRetryBackoffMax) Get() time.Duration {
+	switch {
+	case r <= 0:
+		return DefaultRequestRetryBackoffMax
+	case time.Duration(r)*time.Millisecond <= RequestRetryBackoffMin:
+		return RequestRetryBackoffMin
+	default:
+		return time.Duration(r) * time.Millisecond
+	}
 }
 
 type KubernetesPodSpec struct {
@@ -597,7 +694,7 @@ func (s *KubernetesPodSpec) PodSpecPatch() ([]byte, KubernetesPodSpecPatchType, 
 	}
 
 	if s.PatchPath != "" {
-		if len(s.Patch) > 0 {
+		if s.Patch != "" {
 			return nil, "", fmt.Errorf("%w (%s)", errPatchAmbiguous, s.Name)
 		}
 
@@ -661,10 +758,11 @@ type KubernetesHostPath struct {
 }
 
 type KubernetesPVC struct {
-	Name      string `toml:"name" json:"name" description:"The name of the volume and PVC to use"`
-	MountPath string `toml:"mount_path" description:"Path where volume should be mounted inside of container"`
-	SubPath   string `toml:"sub_path,omitempty" description:"The sub-path of the volume to mount (defaults to volume root)"`
-	ReadOnly  bool   `toml:"read_only,omitempty" description:"If this volume should be mounted read only"`
+	Name             string  `toml:"name" json:"name" description:"The name of the volume and PVC to use"`
+	MountPath        string  `toml:"mount_path" description:"Path where volume should be mounted inside of container"`
+	SubPath          string  `toml:"sub_path,omitempty" description:"The sub-path of the volume to mount (defaults to volume root)"`
+	ReadOnly         bool    `toml:"read_only,omitempty" description:"If this volume should be mounted read only"`
+	MountPropagation *string `toml:"mount_propagation,omitempty" description:"Mount propagation mode for the volume"`
 }
 
 type KubernetesSecret struct {
@@ -1033,12 +1131,17 @@ type CacheS3Config struct {
 	ServerAddress             string     `toml:"ServerAddress,omitempty" long:"server-address" env:"CACHE_S3_SERVER_ADDRESS" description:"A host:port to the used S3-compatible server"`
 	AccessKey                 string     `toml:"AccessKey,omitempty" long:"access-key" env:"CACHE_S3_ACCESS_KEY" description:"S3 Access Key"`
 	SecretKey                 string     `toml:"SecretKey,omitempty" long:"secret-key" env:"CACHE_S3_SECRET_KEY" description:"S3 Secret Key"`
+	SessionToken              string     `toml:"SessionToken,omitempty" long:"session-token" env:"CACHE_S3_SESSION_TOKEN" description:"S3 Session Token"`
 	BucketName                string     `toml:"BucketName,omitempty" long:"bucket-name" env:"CACHE_S3_BUCKET_NAME" description:"Name of the bucket where cache will be stored"`
 	BucketLocation            string     `toml:"BucketLocation,omitempty" long:"bucket-location" env:"CACHE_S3_BUCKET_LOCATION" description:"Name of S3 region"`
 	Insecure                  bool       `toml:"Insecure,omitempty" long:"insecure" env:"CACHE_S3_INSECURE" description:"Use insecure mode (without https)"`
 	AuthenticationType        S3AuthType `toml:"AuthenticationType,omitempty" long:"authentication_type" env:"CACHE_S3_AUTHENTICATION_TYPE" description:"IAM or credentials"`
 	ServerSideEncryption      string     `toml:"ServerSideEncryption,omitempty" long:"server-side-encryption" env:"CACHE_S3_SERVER_SIDE_ENCRYPTION" description:"Server side encryption type (S3, or KMS)"`
 	ServerSideEncryptionKeyID string     `toml:"ServerSideEncryptionKeyID,omitempty" long:"server-side-encryption-key-id" env:"CACHE_S3_SERVER_SIDE_ENCRYPTION_KEY_ID" description:"Server side encryption key ID (alias or Key ID)"`
+	DualStack                 *bool      `toml:"DualStack,omitempty" long:"dual-stack" env:"CACHE_S3_DUAL_STACK" description:"Enable dual-stack (IPv4 and IPv6) endpoints (default: true)" jsonschema:"oneof_type=boolean;null"`
+	PathStyle                 *bool      `toml:"PathStyle,omitempty" long:"path-style" env:"CACHE_S3_PATH_STYLE" description:"Use path style access (default: false)" jsonschema:"oneof_type=boolean;null"`
+	Accelerate                bool       `toml:"Accelerate,omitempty" long:"accelerate" env:"CACHE_S3_ACCELERATE" description:"Enable S3 Transfer Acceleration"`
+	UploadRoleARN             string     `toml:"UploadRoleARN,omitempty" long:"upload-role-arn" env:"CACHE_S3_UPLOAD_ROLE_ARN" description:"Role ARN for uploading cache to S3"`
 }
 
 type CacheAzureCredentials struct {
@@ -1071,13 +1174,6 @@ type RunnerSettings struct {
 
 	Environment []string `toml:"environment,omitempty" json:"environment,omitempty" long:"env" env:"RUNNER_ENV" description:"Custom environment variables injected to build environment"`
 
-	// DEPRECATED
-	// TODO: Remove in 16.0. For more details read https://gitlab.com/gitlab-org/gitlab-runner/-/issues/29405
-	PreCloneScript string `toml:"pre_clone_script,omitempty" json:"pre_clone_script" long:"pre-clone-script" env:"RUNNER_PRE_CLONE_SCRIPT" description:"[DEPRECATED] Use pre_get_sources_script instead"`
-	// DEPRECATED
-	// TODO: Remove in 16.0. For more details read https://gitlab.com/gitlab-org/gitlab-runner/-/issues/29405
-	PostCloneScript string `toml:"post_clone_script,omitempty" json:"post_clone_script" long:"post-clone-script" env:"RUNNER_POST_CLONE_SCRIPT" description:"[DEPRECATED] Use post_get_sources_script instead"`
-
 	PreGetSourcesScript  string `toml:"pre_get_sources_script,omitempty" json:"pre_get_sources_script" long:"pre-get-sources-script" env:"RUNNER_PRE_GET_SOURCES_SCRIPT" description:"Runner-specific commands to be executed on the runner before updating the Git repository an updating submodules."`
 	PostGetSourcesScript string `toml:"post_get_sources_script,omitempty" json:"post_get_sources_script" long:"post-get-sources-script" env:"RUNNER_POST_GET_SOURCES_SCRIPT" description:"Runner-specific commands to be executed on the runner after updating the Git repository and updating submodules."`
 
@@ -1103,8 +1199,10 @@ type RunnerSettings struct {
 
 	FeatureFlags map[string]bool `toml:"feature_flags" json:"feature_flags,omitempty" long:"feature-flags" env:"FEATURE_FLAGS" description:"Enable/Disable feature flags https://docs.gitlab.com/runner/configuration/feature-flags.html"`
 
+	Monitoring *runner.Monitoring `toml:"monitoring,omitempty" json:"monitoring,omitempty" long:"runner-monitoring" description:"(Experimental) Monitoring configuration specific to this runner"`
+
 	Instance   *InstanceConfig   `toml:"instance,omitempty" json:"instance,omitempty"`
-	SSH        *ssh.Config       `toml:"ssh,omitempty" json:"ssh,omitempty" group:"ssh executor" namespace:"ssh"`
+	SSH        *SshConfig        `toml:"ssh,omitempty" json:"ssh,omitempty" group:"ssh executor" namespace:"ssh"`
 	Docker     *DockerConfig     `toml:"docker,omitempty" json:"docker,omitempty" group:"docker executor" namespace:"docker"`
 	Parallels  *ParallelsConfig  `toml:"parallels,omitempty" json:"parallels,omitempty" group:"parallels executor" namespace:"parallels"`
 	VirtualBox *VirtualBoxConfig `toml:"virtualbox,omitempty" json:"virtualbox,omitempty" group:"virtualbox executor" namespace:"virtualbox"`
@@ -1124,7 +1222,9 @@ type RunnerConfig struct {
 	UnhealthyRequestsLimit int            `toml:"unhealthy_requests_limit,omitzero" long:"unhealthy-requests-limit" env:"RUNNER_UNHEALTHY_REQUESTS_LIMIT" description:"The number of 'unhealthy' responses to new job requests after which a runner worker will be disabled"`
 	UnhealthyInterval      *time.Duration `toml:"unhealthy_interval,omitzero" json:",omitempty" long:"unhealthy-interval" ENV:"RUNNER_UNHEALTHY_INTERVAL" description:"Duration for which a runner worker is disabled after exceeding the unhealthy requests limit. Supports syntax like '3600s', '1h30min' etc"`
 
-	SystemIDState *SystemIDState `toml:"-" json:",omitempty"`
+	SystemIDState  *SystemIDState `toml:"-" json:",omitempty"`
+	ConfigLoadedAt time.Time      `toml:"-" json:",omitempty"`
+	ConfigDir      string         `toml:"-" json:",omitempty"`
 
 	RunnerCredentials
 	RunnerSettings
@@ -1140,15 +1240,16 @@ type Config struct {
 	ListenAddress string        `toml:"listen_address,omitempty" json:"listen_address"`
 	SessionServer SessionServer `toml:"session_server,omitempty" json:"session_server"`
 
-	Concurrent    int             `toml:"concurrent" json:"concurrent"`
-	CheckInterval int             `toml:"check_interval" json:"check_interval" description:"Define active checking interval of jobs"`
-	LogLevel      *string         `toml:"log_level" json:"log_level,omitempty" description:"Define log level (one of: panic, fatal, error, warning, info, debug)"`
-	LogFormat     *string         `toml:"log_format" json:"log_format,omitempty" description:"Define log format (one of: runner, text, json)"`
-	User          string          `toml:"user,omitempty" json:"user"`
-	Runners       []*RunnerConfig `toml:"runners" json:"runners,omitempty"`
-	SentryDSN     *string         `toml:"sentry_dsn" json:",omitempty"`
-	ModTime       time.Time       `toml:"-"`
-	Loaded        bool            `toml:"-"`
+	Concurrent       int             `toml:"concurrent" json:"concurrent"`
+	CheckInterval    int             `toml:"check_interval" json:"check_interval" description:"Define active checking interval of jobs"`
+	LogLevel         *string         `toml:"log_level" json:"log_level,omitempty" description:"Define log level (one of: panic, fatal, error, warning, info, debug)"`
+	LogFormat        *string         `toml:"log_format" json:"log_format,omitempty" description:"Define log format (one of: runner, text, json)"`
+	User             string          `toml:"user,omitempty" json:"user"`
+	Runners          []*RunnerConfig `toml:"runners" json:"runners,omitempty"`
+	SentryDSN        *string         `toml:"sentry_dsn" json:",omitempty"`
+	ConnectionMaxAge *time.Duration  `toml:"connection_max_age,omitempty" json:"connection_max_age,omitempty"`
+	ModTime          time.Time       `toml:"-"`
+	Loaded           bool            `toml:"-"`
 
 	ShutdownTimeout int `toml:"shutdown_timeout,omitempty" json:"shutdown_timeout" description:"Number of seconds until the forceful shutdown operation times out and exits the process"`
 
@@ -1189,6 +1290,15 @@ const (
 	S3AuthTypeIAM       S3AuthType = "iam"
 )
 
+type S3EncryptionType string
+
+const (
+	S3EncryptionTypeNone    S3EncryptionType = ""
+	S3EncryptionTypeAes256  S3EncryptionType = "S3"
+	S3EncryptionTypeKms     S3EncryptionType = "KMS"
+	S3EncryptionTypeDsseKms S3EncryptionType = "DSSE-KMS"
+)
+
 func (c *CacheS3Config) AuthType() S3AuthType {
 	authType := S3AuthType(strings.ToLower(string(c.AuthenticationType)))
 
@@ -1206,6 +1316,77 @@ func (c *CacheS3Config) AuthType() S3AuthType {
 	}
 
 	return S3AuthTypeAccessKey
+}
+
+func (c *CacheS3Config) EncryptionType() S3EncryptionType {
+	encryptionType := S3EncryptionType(strings.ToUpper(c.ServerSideEncryption))
+
+	switch encryptionType {
+	case "":
+		return S3EncryptionTypeNone
+	case "S3", "AES256":
+		return S3EncryptionTypeAes256
+	case "KMS", "AWS:KMS":
+		return S3EncryptionTypeKms
+	case "DSSE-KMS", "AWS:KMS:DSSE":
+		return S3EncryptionTypeDsseKms
+	}
+
+	logrus.Warnf("unknown ServerSideEncryption value: %s", encryptionType)
+	return S3EncryptionTypeNone
+}
+
+func (c *CacheS3Config) GetEndpoint() string {
+	if c.ServerAddress == "" {
+		return ""
+	}
+
+	scheme := "https"
+	if c.Insecure {
+		scheme = "http"
+	}
+
+	return fmt.Sprintf("%s://%s", scheme, c.ServerAddress)
+}
+
+func (c *CacheS3Config) GetEndpointURL() *url.URL {
+	endpoint := c.GetEndpoint()
+	if endpoint == "" {
+		return nil
+	}
+
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		logrus.Errorf("error parsing endpoint URL: %v", err)
+		return nil
+	}
+
+	return u
+}
+
+// PathStyleEnabled() will return true if the endpoint needs to use
+// the legacy, path-style access to S3. If the value is not specified,
+// it will auto-detect and return false if the server address appears
+// to be for AWS or Google. Otherwise, PathStyleEnabled() will return false.
+func (c *CacheS3Config) PathStyleEnabled() bool {
+	// Preserve the previous behavior of auto-detection by default
+	if c.PathStyle == nil {
+		u := c.GetEndpointURL()
+		if u == nil {
+			return false
+		}
+
+		return !s3utils.IsVirtualHostSupported(*u, c.BucketName)
+	}
+
+	return *c.PathStyle
+}
+
+func (c *CacheS3Config) DualStackEnabled() bool {
+	if c.DualStack == nil {
+		return true
+	}
+	return *c.DualStack
 }
 
 func (c *CacheConfig) GetPath() string {
@@ -1248,22 +1429,6 @@ func (r *RunnerSettings) IsFeatureFlagDefined(name string) bool {
 	return ok
 }
 
-func (r *RunnerSettings) GetPreGetSourcesScript() string {
-	if r.PreGetSourcesScript != "" {
-		return r.PreGetSourcesScript
-	}
-
-	return r.PreCloneScript
-}
-
-func (r *RunnerSettings) GetPostGetSourcesScript() string {
-	if r.PostGetSourcesScript != "" {
-		return r.PostGetSourcesScript
-	}
-
-	return r.PostCloneScript
-}
-
 func getDuration(source *int, defaultValue time.Duration) time.Duration {
 	if source == nil {
 		return defaultValue
@@ -1285,19 +1450,41 @@ func (c *SessionServer) GetSessionTimeout() time.Duration {
 	return DefaultSessionTimeout
 }
 
-func (c *DockerConfig) GetNanoCPUs() (int64, error) {
-	if c.CPUS == "" {
+type SshConfig struct {
+	User                         string `toml:"user,omitempty" json:"user,omitempty" long:"user" env:"SSH_USER" description:"User name"`
+	Password                     string `toml:"password,omitempty" json:"password,omitempty" long:"password" env:"SSH_PASSWORD" description:"User password"`
+	Host                         string `toml:"host,omitempty" json:"host,omitempty" long:"host" env:"SSH_HOST" description:"Remote host"`
+	Port                         string `toml:"port,omitempty" json:"port,omitempty" long:"port" env:"SSH_PORT" description:"Remote host port"`
+	IdentityFile                 string `toml:"identity_file,omitempty" json:"identity_file,omitempty" long:"identity-file" env:"SSH_IDENTITY_FILE" description:"Identity file to be used"`
+	DisableStrictHostKeyChecking *bool  `toml:"disable_strict_host_key_checking,omitempty" json:"disable_strict_host_key_checking,omitempty" long:"disable-strict-host-key-checking" env:"DISABLE_STRICT_HOST_KEY_CHECKING" description:"Disable SSH strict host key checking"`
+	KnownHostsFile               string `toml:"known_hosts_file,omitempty" json:"known_hosts_file,omitempty" long:"known-hosts-file" env:"KNOWN_HOSTS_FILE" description:"Location of known_hosts file. Defaults to ~/.ssh/known_hosts"`
+}
+
+func (c *SshConfig) ShouldDisableStrictHostKeyChecking() bool {
+	return c.DisableStrictHostKeyChecking != nil && *c.DisableStrictHostKeyChecking
+}
+
+func (c *DockerConfig) computeNanoCPUs(value string) (int64, error) {
+	if value == "" {
 		return 0, nil
 	}
 
-	cpu, ok := new(big.Rat).SetString(c.CPUS)
+	cpu, ok := new(big.Rat).SetString(value)
 	if !ok {
-		return 0, fmt.Errorf("failed to parse %v as a rational number", c.CPUS)
+		return 0, fmt.Errorf("failed to parse %s as a rational number", value)
 	}
 
 	nano, _ := cpu.Mul(cpu, big.NewRat(1e9, 1)).Float64()
 
 	return int64(nano), nil
+}
+
+func (c *DockerConfig) GetNanoCPUs() (int64, error) {
+	return c.computeNanoCPUs(c.CPUS)
+}
+
+func (c *DockerConfig) GetServiceNanoCPUs() (int64, error) {
+	return c.computeNanoCPUs(c.ServiceCPUS)
 }
 
 func (c *DockerConfig) getMemoryBytes(size string, fieldName string) int64 {
@@ -1325,6 +1512,18 @@ func (c *DockerConfig) GetMemoryReservation() int64 {
 	return c.getMemoryBytes(c.MemoryReservation, "memory_reservation")
 }
 
+func (c *DockerConfig) GetServiceMemory() int64 {
+	return c.getMemoryBytes(c.ServiceMemory, "service_memory")
+}
+
+func (c *DockerConfig) GetServiceMemorySwap() int64 {
+	return c.getMemoryBytes(c.ServiceMemorySwap, "service_memory_swap")
+}
+
+func (c *DockerConfig) GetServiceMemoryReservation() int64 {
+	return c.getMemoryBytes(c.ServiceMemoryReservation, "service_memory_reservation")
+}
+
 func (c *DockerConfig) GetOomKillDisable() *bool {
 	return &c.OomKillDisable
 }
@@ -1346,12 +1545,30 @@ func (c *DockerConfig) GetExpandedServices(vars JobVariables) []Service {
 	return getExpandedServices(c.Services, vars)
 }
 
-func (c *KubernetesConfig) GetPollAttempts() int {
+func (c *DockerConfig) GetServicesLimit() int {
+	if c.ServicesLimit == nil {
+		return -1
+	}
+
+	return *c.ServicesLimit
+}
+
+func (c *KubernetesConfig) GetPollTimeout() int {
 	if c.PollTimeout <= 0 {
 		c.PollTimeout = KubernetesPollTimeout
 	}
+	return c.PollTimeout
+}
 
-	return c.PollTimeout / c.GetPollInterval()
+func (c *KubernetesConfig) GetPollInterval() int {
+	if c.PollInterval <= 0 {
+		c.PollInterval = KubernetesPollInterval
+	}
+	return c.PollInterval
+}
+
+func (c *KubernetesConfig) GetPollAttempts() int {
+	return c.GetPollTimeout() / c.GetPollInterval()
 }
 
 func (c *KubernetesConfig) GetCleanupResourcesTimeout() time.Duration {
@@ -1360,14 +1577,6 @@ func (c *KubernetesConfig) GetCleanupResourcesTimeout() time.Duration {
 	}
 
 	return *c.CleanupResourcesTimeout
-}
-
-func (c *KubernetesConfig) GetPollInterval() int {
-	if c.PollInterval <= 0 {
-		c.PollInterval = KubernetesPollInterval
-	}
-
-	return c.PollInterval
 }
 
 func (c *KubernetesConfig) GetResourceAvailabilityCheckMaxAttempts() int {
@@ -1429,39 +1638,6 @@ func (c *KubernetesConfig) GetPodSecurityContext() *api.PodSecurityContext {
 		SupplementalGroups: podSecurityContext.SupplementalGroups,
 		SELinuxOptions:     seLinuxOptions,
 	}
-}
-
-// GetCleanupGracePeriodSeconds returns the effective value of CleanupGracePeriodSeconds
-// depending on TerminationGracePeriodSeconds.
-// Support for TerminationGracePeriodSeconds will be removed with
-// https://gitlab.com/gitlab-org/gitlab-runner/-/issues/28165.
-func (c *KubernetesConfig) GetCleanupGracePeriodSeconds() *int64 {
-	if c.TerminationGracePeriodSeconds != nil {
-		return c.TerminationGracePeriodSeconds
-	}
-
-	return c.CleanupGracePeriodSeconds
-}
-
-// GetPodTerminationGracePeriodSeconds returns the effective value of PodTerminationGracePeriodSeconds
-// depending on TerminationGracePeriodSeconds.
-// Support for TerminationGracePeriodSeconds will be removed with
-// https://gitlab.com/gitlab-org/gitlab-runner/-/issues/28165.
-func (c *KubernetesConfig) GetPodTerminationGracePeriodSeconds() *int64 {
-	if c.TerminationGracePeriodSeconds != nil {
-		return c.TerminationGracePeriodSeconds
-	}
-
-	// For backwards compatibility, the default value of the Pod termination should remain zero since that means
-	// "terminate immediately" as opposed to nil, which by default is a timeout of 30 seconds as per http://gitlab.com/gitlab-org/gitlab-runner/blob/45472cdf02591942c9a95d2ce38ef5ff3a38d842/vendor/k8s.io/api/core/v1/types.go#L2988-2988.
-	// For details refer to https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/2130.
-	// Will be removed with https://gitlab.com/gitlab-org/gitlab-runner/-/issues/28165.
-	var defaultPodTerminationGracePeriod int64
-	if c.PodTerminationGracePeriodSeconds == nil {
-		return &defaultPodTerminationGracePeriod
-	}
-
-	return c.PodTerminationGracePeriodSeconds
 }
 
 func (c *KubernetesConfig) GetAffinity() *api.Affinity {
@@ -1544,7 +1720,7 @@ func (c *LabelSelector) GetLabelSelectorMatchExpressions() []metav1.LabelSelecto
 	var labelSelectorRequirement []metav1.LabelSelectorRequirement
 
 	for _, label := range c.MatchExpressions {
-		var expression = metav1.LabelSelectorRequirement{
+		expression := metav1.LabelSelectorRequirement{
 			Key:      label.Key,
 			Operator: metav1.LabelSelectorOperator(label.Operator),
 			Values:   label.Values,
@@ -1612,7 +1788,7 @@ func (c *WeightedPodAffinityTerm) GetWeightedPodAffinityTerm() api.WeightedPodAf
 }
 
 func (c *NodeSelectorTerm) GetNodeSelectorTerm() api.NodeSelectorTerm {
-	var nodeSelectorTerm = api.NodeSelectorTerm{}
+	nodeSelectorTerm := api.NodeSelectorTerm{}
 	for _, expression := range c.MatchExpressions {
 		nodeSelectorTerm.MatchExpressions = append(
 			nodeSelectorTerm.MatchExpressions,
@@ -1790,7 +1966,9 @@ func (c *RunnerCredentials) ShortDescription() string {
 }
 
 func (c *RunnerCredentials) UniqueID() string {
-	return c.URL + c.Token
+	// Shorten the token to ensure that it won't be exposed in logged messages.
+	token := helpers.ShortenToken(c.Token)
+	return c.URL + token
 }
 
 func (c *RunnerCredentials) Log() *logrus.Entry {
@@ -1859,39 +2037,6 @@ func (c *RunnerConfig) GetVariables() JobVariables {
 	return variables
 }
 
-// rewriteGetSourcesHooks Updates values of (pre|post)_get_sources_script setting with the value of
-// (pre|post)_clone_script.
-//
-// Update happens only when the "source" (old) setting is non empty and the "target" (new) setting
-// is empty
-//
-// DEPRECATED
-// TODO: Remove in 16.0. For more details read https://gitlab.com/gitlab-org/gitlab-runner/-/issues/29405
-func (c *RunnerConfig) rewriteGetSourcesHooks() {
-	log := logrus.WithFields(logrus.Fields{
-		"runner":      c.ShortDescription(),
-		"runner_name": c.Name,
-	})
-
-	if c.PreCloneScript != "" {
-		log.Warning("pre_clone_script is deprecated; use pre_get_sources_script instead")
-
-		if c.PreGetSourcesScript == "" {
-			c.PreGetSourcesScript = c.PreCloneScript
-			log.Warning("pre_get_sources_script is not defined; copying value of pre_clone_script")
-		}
-	}
-
-	if c.PostCloneScript != "" {
-		log.Warning("post_clone_script is deprecated; use post_get_sources_script instead")
-
-		if c.PostGetSourcesScript == "" {
-			c.PostGetSourcesScript = c.PostCloneScript
-			log.Warning("post_get_sources_script is not defined; copying value of post_clone_script")
-		}
-	}
-}
-
 // DeepCopy attempts to make a deep clone of the object
 func (c *RunnerConfig) DeepCopy() (*RunnerConfig, error) {
 	var r RunnerConfig
@@ -1907,6 +2052,15 @@ func (c *RunnerConfig) DeepCopy() (*RunnerConfig, error) {
 	}
 
 	r.SystemIDState = c.SystemIDState
+	r.ConfigLoadedAt = c.ConfigLoadedAt
+	r.ConfigDir = c.ConfigDir
+
+	if r.Monitoring != nil {
+		err = r.Monitoring.Compile()
+		if err != nil {
+			return nil, fmt.Errorf("compiling monitoring sections: %w", err)
+		}
+	}
 
 	return &r, err
 }
@@ -1946,24 +2100,33 @@ func (c *Config) LoadConfig(configFile string) error {
 	}
 
 	if _, err = toml.DecodeFile(configFile, c); err != nil {
-		return err
+		return fmt.Errorf("decoding configuration file: %v", err)
 	}
 
 	for _, runner := range c.Runners {
-		runner.rewriteGetSourcesHooks()
-
-		if runner.Machine == nil {
-			continue
+		if runner.Machine != nil {
+			err := runner.Machine.CompilePeriods()
+			if err != nil {
+				return fmt.Errorf("compiling docker machine autoscaling periods: %w", err)
+			}
+			runner.Machine.logDeprecationWarning()
 		}
 
-		err := runner.Machine.CompilePeriods()
-		if err != nil {
-			return err
+		if runner.Monitoring != nil {
+			err = runner.Monitoring.Compile()
+			if err != nil {
+				return fmt.Errorf("compiling monitoring sections: %w", err)
+			}
 		}
-		runner.Machine.logDeprecationWarning()
 	}
 
 	c.ModTime = info.ModTime()
+
+	if c.ConnectionMaxAge == nil {
+		defaultValue := DefaultConnectionMaxAge
+		c.ConnectionMaxAge = &defaultValue
+	}
+
 	c.Loaded = true
 
 	return nil

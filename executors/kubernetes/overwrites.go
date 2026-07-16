@@ -28,6 +28,9 @@ const (
 	// NodeSelectorOverwriteVariablePrefix is the prefix for all the JobVariable keys containing
 	// user overwritten NodeSelectors
 	NodeSelectorOverwriteVariablePrefix = "KUBERNETES_NODE_SELECTOR_"
+	// NodeTolerationsOverwriteVariablePrefix is the prefix for all the JobVariable keys containing
+	// user overwritten NodeTolerations
+	NodeTolerationsOverwriteVariablePrefix = "KUBERNETES_NODE_TOLERATIONS_"
 	// CPULimitOverwriteVariableValue is the key for the JobVariable containing user overwritten cpu limit
 	CPULimitOverwriteVariableValue = "KUBERNETES_CPU_LIMIT"
 	// CPURequestOverwriteVariableValue is the key for the JobVariable containing user overwritten cpu limit
@@ -109,12 +112,13 @@ func (m *malformedOverwriteError) Is(err error) bool {
 }
 
 type overwrites struct {
-	namespace      string
-	serviceAccount string
-	bearerToken    string
-	podLabels      map[string]string
-	podAnnotations map[string]string
-	nodeSelector   map[string]string
+	namespace       string
+	serviceAccount  string
+	bearerToken     string
+	podLabels       map[string]string
+	podAnnotations  map[string]string
+	nodeSelector    map[string]string
+	nodeTolerations map[string]string
 
 	buildLimits     api.ResourceList
 	serviceLimits   api.ResourceList
@@ -122,9 +126,11 @@ type overwrites struct {
 	buildRequests   api.ResourceList
 	serviceRequests api.ResourceList
 	helperRequests  api.ResourceList
+
+	explicitServiceLimits   map[string]api.ResourceList
+	explicitServiceRequests map[string]api.ResourceList
 }
 
-//nolint:funlen
 func createOverwrites(
 	config *common.KubernetesConfig,
 	variables common.JobVariables,
@@ -178,6 +184,7 @@ func createOverwrites(
 		variables,
 		PodLabelsOverwriteVariablePrefix,
 		logger,
+		splitMapOverwrite,
 	)
 	if err != nil {
 		return nil, err
@@ -190,6 +197,7 @@ func createOverwrites(
 		variables,
 		PodAnnotationsOverwriteVariablePrefix,
 		logger,
+		splitMapOverwrite,
 	)
 	if err != nil {
 		return nil, err
@@ -202,6 +210,20 @@ func createOverwrites(
 		variables,
 		NodeSelectorOverwriteVariablePrefix,
 		logger,
+		splitMapOverwrite,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	o.nodeTolerations, err = o.evaluateMapOverwrite(
+		"NodeTolerations",
+		config.NodeTolerations,
+		config.NodeTolerationsOverwriteAllowed,
+		variables,
+		NodeTolerationsOverwriteVariablePrefix,
+		logger,
+		splitToleration,
 	)
 	if err != nil {
 		return nil, err
@@ -271,6 +293,117 @@ func (o *overwrites) evaluateMaxBuildResourcesOverwrite(
 	return nil
 }
 
+func (o *overwrites) evaluateExplicitServiceResourceOverwrite(
+	config *common.KubernetesConfig,
+	serviceName string,
+	serviceVariables common.JobVariables,
+	logger buildlogger.Logger,
+) (err error) {
+	cpuRequest := serviceVariables.Value(ServiceCPURequestOverwriteVariableValue)
+	memoryRequest := serviceVariables.Value(ServiceMemoryRequestOverwriteVariableValue)
+	ephemeralStorageRequest := serviceVariables.Value(ServiceEphemeralStorageRequestOverwriteVariableValue)
+
+	cpuLimit := serviceVariables.Value(ServiceCPULimitOverwriteVariableValue)
+	memoryLimit := serviceVariables.Value(ServiceMemoryLimitOverwriteVariableValue)
+	ephemeralStorageLimit := serviceVariables.Value(ServiceEphemeralStorageLimitOverwriteVariableValue)
+
+	limitsOverwrites, err := o.evaluateServiceResourceOverwrites(
+		"Limits",
+		config,
+		cpuLimit,
+		memoryLimit,
+		ephemeralStorageLimit,
+		logger,
+	)
+
+	if err != nil {
+		return fmt.Errorf("invalid service limits specified: %w", err)
+	}
+
+	if limitsOverwrites != nil {
+		if len(o.explicitServiceLimits) == 0 {
+			o.explicitServiceLimits = make(map[string]api.ResourceList)
+		}
+		o.explicitServiceLimits[serviceName] = limitsOverwrites
+	}
+
+	requestsOverwrites, err := o.evaluateServiceResourceOverwrites(
+		"Requests",
+		config,
+		cpuRequest,
+		memoryRequest,
+		ephemeralStorageRequest,
+		logger,
+	)
+
+	if err != nil {
+		return fmt.Errorf("invalid service requests specified: %w", err)
+	}
+
+	if requestsOverwrites != nil {
+		if len(o.explicitServiceRequests) == 0 {
+			o.explicitServiceRequests = make(map[string]api.ResourceList)
+		}
+		o.explicitServiceRequests[serviceName] = requestsOverwrites
+	}
+	return nil
+}
+
+func (o *overwrites) evaluateServiceResourceOverwrites(
+	resourceType string,
+	config *common.KubernetesConfig,
+	cpu string,
+	memory string,
+	ephemeralStorage string,
+	logger buildlogger.Logger,
+) (api.ResourceList, error) {
+	switch resourceType {
+	case "Limits":
+		return o.evaluateMaxResourceListOverwrite(
+			"ServiceCPULimit",
+			"ServiceMemoryLimit",
+			"ServiceEphemeralStorageLimit",
+			getServiceResourceValue(o.serviceLimits, api.ResourceCPU),
+			getServiceResourceValue(o.serviceLimits, api.ResourceMemory),
+			getServiceResourceValue(o.serviceLimits, api.ResourceEphemeralStorage),
+			config.ServiceCPULimitOverwriteMaxAllowed,
+			config.ServiceMemoryLimitOverwriteMaxAllowed,
+			config.ServiceEphemeralStorageLimitOverwriteMaxAllowed,
+			cpu,
+			memory,
+			ephemeralStorage,
+			logger,
+		)
+
+	case "Requests":
+		return o.evaluateMaxResourceListOverwrite(
+			"ServiceCPURequest",
+			"ServiceMemoryRequest",
+			"ServiceEphemeralStorageRequest",
+			getServiceResourceValue(o.serviceRequests, api.ResourceCPU),
+			getServiceResourceValue(o.serviceRequests, api.ResourceMemory),
+			getServiceResourceValue(o.serviceRequests, api.ResourceEphemeralStorage),
+			config.ServiceCPURequestOverwriteMaxAllowed,
+			config.ServiceMemoryRequestOverwriteMaxAllowed,
+			config.ServiceEphemeralStorageRequestOverwriteMaxAllowed,
+			cpu,
+			memory,
+			ephemeralStorage,
+			logger,
+		)
+	default:
+		return nil, fmt.Errorf("invalid resource type %s, only Requests and Limits are valid values", resourceType)
+	}
+}
+
+func getServiceResourceValue(resourceList api.ResourceList, resource api.ResourceName) string {
+	if value, ok := resourceList[resource]; ok {
+		return value.String()
+	}
+
+	return ""
+}
+
 func (o *overwrites) evaluateMaxServiceResourcesOverwrite(
 	config *common.KubernetesConfig,
 	variables common.JobVariables,
@@ -315,6 +448,24 @@ func (o *overwrites) evaluateMaxServiceResourcesOverwrite(
 	}
 
 	return nil
+}
+
+func (o *overwrites) getServiceResourceLimits(serviceName string) api.ResourceList {
+	switch limits, ok := o.explicitServiceLimits[serviceName]; ok {
+	case true:
+		return limits
+	default:
+		return o.serviceLimits
+	}
+}
+
+func (o *overwrites) getServiceResourceRequests(serviceName string) api.ResourceList {
+	switch requests, ok := o.explicitServiceRequests[serviceName]; ok {
+	case true:
+		return requests
+	default:
+		return o.serviceRequests
+	}
 }
 
 func (o *overwrites) evaluateMaxHelperResourcesOverwrite(
@@ -424,6 +575,23 @@ func splitMapOverwrite(str string) (string, string, error) {
 	return "", "", &malformedOverwriteError{value: str, pattern: "k=v"}
 }
 
+// splitToleration splits 'key[=value]:effect' on ':' if present, and returns
+// keyvalue, effect, and a nil error, meeting the split function signature in
+// the evaluateMapOverwrite method.
+// Should toleration be empty, the resulting api.Toleration added to the
+// api.PodSpec will have api.Toleration.Operator set to Exists, allowing
+// the CI job pod to tolerate all node taints
+func splitToleration(toleration string) (string, string, error) {
+	effect := ""
+	colonParts := strings.SplitN(toleration, ":", 2)
+	if len(colonParts) > 1 {
+		effect = colonParts[1]
+	}
+	keyvalue := colonParts[0]
+
+	return keyvalue, effect, nil
+}
+
 func (o *overwrites) evaluateMapOverwrite(
 	fieldName string,
 	values map[string]string,
@@ -431,6 +599,7 @@ func (o *overwrites) evaluateMapOverwrite(
 	variables common.JobVariables,
 	variablesSelector string,
 	logger buildlogger.Logger,
+	split func(string) (string, string, error),
 ) (map[string]string, error) {
 	if regex == "" {
 		logger.Debugln("Regex allowing overrides for", fieldName, "is empty, disabling override.")
@@ -451,7 +620,7 @@ func (o *overwrites) evaluateMapOverwrite(
 			return nil, err
 		}
 
-		key, value, err := splitMapOverwrite(variable.Value)
+		key, value, err := split(variable.Value)
 		if err != nil {
 			return nil, err
 		}

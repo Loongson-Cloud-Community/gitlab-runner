@@ -27,7 +27,6 @@ import (
 	_ "gitlab.com/gitlab-org/gitlab-runner/executors/docker/machine"
 	_ "gitlab.com/gitlab-org/gitlab-runner/executors/kubernetes"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers"
-	"gitlab.com/gitlab-org/gitlab-runner/helpers/ssh"
 	"gitlab.com/gitlab-org/gitlab-runner/shells"
 )
 
@@ -635,14 +634,14 @@ func assertExecutorDefaultValues(t *testing.T, executor string, s *commands.Regi
 	}
 }
 
-func assertDefaultSSHLogin(t *testing.T, sshCfg *ssh.Config) {
+func assertDefaultSSHLogin(t *testing.T, sshCfg *common.SshConfig) {
 	require.NotNil(t, sshCfg)
 	assert.Equal(t, "user", sshCfg.User)
 	assert.Equal(t, "password", sshCfg.Password)
 	assert.Equal(t, "/home/user/.ssh/id_rsa", sshCfg.IdentityFile)
 }
 
-func assertDefaultSSHServer(t *testing.T, sshCfg *ssh.Config) {
+func assertDefaultSSHServer(t *testing.T, sshCfg *common.SshConfig) {
 	require.NotNil(t, sshCfg)
 	assert.Equal(t, "gitlab.example.com", sshCfg.Host)
 	assert.Equal(t, "22", sshCfg.Port)
@@ -689,14 +688,14 @@ func assertExecutorOverridenValues(t *testing.T, executor string, s *commands.Re
 	}
 }
 
-func assertOverridenSSHLogin(t *testing.T, sshCfg *ssh.Config) {
+func assertOverridenSSHLogin(t *testing.T, sshCfg *common.SshConfig) {
 	require.NotNil(t, sshCfg)
 	assert.Equal(t, "root", sshCfg.User)
 	assert.Equal(t, "admin", sshCfg.Password)
 	assert.Equal(t, "/root/.ssh/id_rsa", sshCfg.IdentityFile)
 }
 
-func assertOverridenSSHServer(t *testing.T, sshCfg *ssh.Config) {
+func assertOverridenSSHServer(t *testing.T, sshCfg *common.SshConfig) {
 	require.NotNil(t, sshCfg)
 	assert.Equal(t, "ssh.gitlab.example.com", sshCfg.Host)
 	assert.Equal(t, "8822", sshCfg.Port)
@@ -788,6 +787,7 @@ func TestExecute_MergeConfigTemplate(t *testing.T) {
 
 		baseOutputConfigFmt = `concurrent = 1
 check_interval = 0
+connection_max_age = "15m0s"
 shutdown_timeout = 0
 
 [session_server]
@@ -802,8 +802,12 @@ shutdown_timeout = 0
   token_expires_at = 0001-01-01T00:00:00Z
   executor = "shell"
   shell = "pwsh"
+  [runners.custom_build_dir]
   [runners.cache]
     MaxUploadedArchiveSize = 0
+    [runners.cache.s3]
+    [runners.cache.gcs]
+    [runners.cache.azure]
 `
 	)
 
@@ -849,6 +853,7 @@ shutdown_timeout = 0
 			errExpected: false,
 			expectedFileContentFmt: `concurrent = 1
 check_interval = 0
+connection_max_age = "15m0s"
 shutdown_timeout = 0
 
 [session_server]
@@ -863,8 +868,12 @@ shutdown_timeout = 0
   token_expires_at = 0001-01-01T00:00:00Z
   executor = "shell"
   shell = "pwsh"
+  [runners.custom_build_dir]
   [runners.cache]
     MaxUploadedArchiveSize = 0
+    [runners.cache.s3]
+    [runners.cache.gcs]
+    [runners.cache.azure]
 `,
 		},
 		"incorrect config template merge": {

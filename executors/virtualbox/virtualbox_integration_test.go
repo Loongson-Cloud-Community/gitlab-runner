@@ -14,7 +14,6 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/buildtest"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers"
-	"gitlab.com/gitlab-org/gitlab-runner/helpers/ssh"
 )
 
 const (
@@ -22,7 +21,7 @@ const (
 	vboxManage = "vboxmanage"
 )
 
-var vboxSSHConfig = &ssh.Config{
+var vboxSSHConfig = &common.SshConfig{
 	User:     "vagrant",
 	Password: "vagrant",
 }
@@ -54,9 +53,9 @@ func TestBuildScriptSections(t *testing.T) {
 	helpers.SkipIntegrationTests(t, vboxManage, "--version")
 
 	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
-		if shell == "cmd" || shell == "pwsh" || shell == "powershell" {
+		if shell == "pwsh" || shell == "powershell" {
 			// support for pwsh and powershell tracked in https://gitlab.com/gitlab-org/gitlab-runner/-/issues/28119
-			t.Skip("CMD, pwsh, powershell not supported")
+			t.Skip("pwsh, powershell not supported")
 		}
 
 		successfulBuild, err := common.GetRemoteBuildResponse(`echo "Hello

@@ -113,9 +113,9 @@ func TestBuildSuccess(t *testing.T) {
 
 func TestBuildScriptSections(t *testing.T) {
 	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
-		if shell == "cmd" || shell == "pwsh" || shell == "powershell" {
+		if shell == "pwsh" || shell == "powershell" {
 			// support for pwsh and powershell tracked in https://gitlab.com/gitlab-org/gitlab-runner/-/issues/28119
-			t.Skip("CMD, pwsh, powershell not supported")
+			t.Skip("pwsh, powershell not supported")
 		}
 		successfulBuild, err := common.GetSuccessfulMultilineCommandBuild()
 		require.NoError(t, err)
@@ -233,18 +233,7 @@ func TestBuildCancel(t *testing.T) {
 	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
 		build := newBuild(t, common.JobResponse{}, shell)
 
-		updateSleepForCMD := func(_ *testing.T, build *common.Build) {
-			if shell != "cmd" {
-				return
-			}
-
-			resp, err := common.GetRemoteLongRunningBuildWithAfterScriptCMD()
-			require.NoError(t, err)
-
-			build.JobResponse = resp
-		}
-
-		buildtest.RunBuildWithCancel(t, build.Runner, updateSleepForCMD)
+		buildtest.RunBuildWithCancel(t, build.Runner, nil)
 	})
 }
 
@@ -263,8 +252,8 @@ func TestBuildWithGitStrategyCloneWithoutLFS(t *testing.T) {
 
 		build := newBuild(t, successfulBuild, shell)
 
-		build.Runner.PreCloneScript = "echo pre-clone-script"
-		build.Runner.PostCloneScript = "echo post-clone-script"
+		build.Runner.PreGetSourcesScript = "echo pre-clone-script"
+		build.Runner.PostGetSourcesScript = "echo post-clone-script"
 		build.Variables = append(build.Variables, common.JobVariable{Key: "GIT_STRATEGY", Value: "clone"})
 
 		out, err := buildtest.RunBuildReturningOutput(t, build)
@@ -287,8 +276,8 @@ func TestBuildWithGitStrategyCloneNoCheckoutWithoutLFS(t *testing.T) {
 
 		build := newBuild(t, successfulBuild, shell)
 
-		build.Runner.PreCloneScript = "echo pre-clone-script"
-		build.Runner.PostCloneScript = "echo post-clone-script"
+		build.Runner.PreGetSourcesScript = "echo pre-clone-script"
+		build.Runner.PostGetSourcesScript = "echo post-clone-script"
 		build.Variables = append(
 			build.Variables,
 			common.JobVariable{Key: "GIT_STRATEGY", Value: "clone"},
@@ -332,6 +321,30 @@ func TestBuildWithGitSubmoduleStrategyRecursiveAndGitStrategyNone(t *testing.T) 
 	})
 }
 
+func TestBuildWithGitSubmoduleStrategyRecursiveAndGitStrategyEmpty(t *testing.T) {
+	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
+		successfulBuild, err := common.GetSuccessfulBuild()
+		require.NoError(t, err)
+
+		build := newBuild(t, successfulBuild, shell)
+
+		build.Variables = append(
+			build.Variables,
+			common.JobVariable{Key: "GIT_STRATEGY", Value: "empty"},
+			common.JobVariable{Key: "GIT_SUBMODULE_STRATEGY", Value: "recursive"},
+		)
+
+		out, err := buildtest.RunBuildReturningOutput(t, build)
+		assert.NoError(t, err)
+		assert.Contains(t, out, "Skipping Git repository setup and creating an empty build directory")
+		assert.Contains(t, out, "Skipping Git submodules setup")
+		assert.NotContains(t, out, "Created fresh repository")
+		assert.NotContains(t, out, "Fetching changes")
+		assert.NotContains(t, out, "Updating/initializing submodules...")
+		assert.NotContains(t, out, "Updating/initializing submodules recursively...")
+	})
+}
+
 func TestBuildWithoutDebugTrace(t *testing.T) {
 	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
 		successfulBuild, err := common.GetSuccessfulBuild()
@@ -366,7 +379,6 @@ func TestBuildMultilineCommand(t *testing.T) {
 		"bash":       common.GetMultilineBashBuild,
 		"powershell": common.GetMultilineBashBuildPowerShell,
 		"pwsh":       common.GetMultilineBashBuildPowerShell,
-		"cmd":        common.GetMultilineBashBuildCmd,
 	}
 
 	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
@@ -389,10 +401,6 @@ func TestBuildMultilineCommand(t *testing.T) {
 
 func TestBuildWithGoodGitSSLCAInfo(t *testing.T) {
 	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
-		if shell == "cmd" {
-			t.Skip("This test doesn't support Windows CMD (which is deprecated)")
-		}
-
 		successfulBuild, err := common.GetRemoteGitLabComTLSBuild()
 		require.NoError(t, err)
 
@@ -415,8 +423,8 @@ func TestBuildWithGitSSLAndStrategyFetch(t *testing.T) {
 
 		build := newBuild(t, successfulBuild, shell)
 
-		build.Runner.PreCloneScript = "echo pre-clone-script"
-		build.Runner.PostCloneScript = "echo post-clone-script"
+		build.Runner.PreGetSourcesScript = "echo pre-clone-script"
+		build.Runner.PostGetSourcesScript = "echo post-clone-script"
 		build.Variables = append(build.Variables, common.JobVariable{Key: "GIT_STRATEGY", Value: "fetch"})
 
 		out, err := buildtest.RunBuildReturningOutput(t, build)
@@ -511,10 +519,6 @@ func TestBuildOnCustomDirectory(t *testing.T) {
 	}
 
 	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
-		if shell == "cmd" {
-			t.Skip("This test doesn't support Windows CMD (which is deprecated)")
-		}
-
 		for testName, tt := range tests {
 			t.Run(testName, func(t *testing.T) {
 				cmd, ok := commands[shell]

@@ -4,9 +4,13 @@ group: Runner
 info: To determine the technical writer assigned to the Stage/Group associated with this page, see https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
 ---
 
-# Self-signed certificates or custom Certification Authorities **(FREE ALL)**
+# Self-signed certificates or custom Certification Authorities
 
-> Introduced in GitLab Runner 0.7.0
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** GitLab.com, Self-managed
+
+> - Introduced in GitLab Runner 0.7.0
 
 GitLab Runner provides two options to configure certificates to be used to verify TLS peers:
 
@@ -49,11 +53,11 @@ GitLab Runner supports the following options:
   under the `[[runners]]` section. This allows you to specify a custom certificate file.
   This file will be read every time the Runner tries to access the GitLab server.
   If you are using GitLab Runner Helm chart, you will need to configure certificates as described in
-  [Providing a custom certificate for accessing GitLab](../install/kubernetes.md#providing-a-custom-certificate-for-accessing-gitlab).
+  [Access GitLab with a custom certificate](../install/kubernetes_helm_chart_configuration.md#access-gitlab-with-a-custom-certificate).
 
 - **Read a PEM certificate**: GitLab Runner reads the PEM certificate (**DER format is not supported**) from a
   predefined file:
-  - `/etc/gitlab-runner/certs/gitlab.example.com.crt` on *nix systems when GitLab Runner is executed as `root`.
+  - `/etc/gitlab-runner/certs/gitlab.example.com.crt` on \*nix systems when GitLab Runner is executed as `root`.
 
     If your server address is `https://gitlab.example.com:8443/`, create the
     certificate file at: `/etc/gitlab-runner/certs/gitlab.example.com.crt`.
@@ -70,7 +74,7 @@ GitLab Runner supports the following options:
     echo | openssl s_client -CAfile /etc/gitlab-runner/certs/gitlab.example.com.crt -connect gitlab.example.com:443 -servername gitlab.example.com
     ```
 
-  - `~/.gitlab-runner/certs/gitlab.example.com.crt` on *nix systems when GitLab Runner is executed as non-`root`.
+  - `~/.gitlab-runner/certs/gitlab.example.com.crt` on \*nix systems when GitLab Runner is executed as non-`root`.
   - `./certs/gitlab.example.com.crt` on other systems. If running GitLab Runner as a Windows service,
     this will not work. Specify a custom certificate file instead.
 
@@ -134,65 +138,65 @@ To install the certificate:
    the scripts can see them. Do this by adding a volume inside the respective key inside
    the `[runners.docker]` in the `config.toml` file, for example:
 
-    - **Linux**:
+   - **Linux**:
+
+     ```toml
+     [[runners]]
+       name = "docker"
+       url = "https://example.com/"
+       token = "TOKEN"
+       executor = "docker"
+
+       [runners.docker]
+          image = "ubuntu:latest"
+
+          # Add path to your ca.crt file in the volumes list
+          volumes = ["/cache", "/path/to-ca-cert-dir/ca.crt:/etc/gitlab-runner/certs/ca.crt:ro"]
+     ```
+
+1. **Linux-only**: Use the mapped file (e.g `ca.crt`) in a [`pre_build_script`](advanced-configuration.md#the-runners-section) that:
+   1. Copies it to `/usr/local/share/ca-certificates/ca.crt` inside the Docker container.
+   1. Installs it by running `update-ca-certificates --fresh`. For example (commands
+      vary based on the distribution you're using):
+
+      - On Ubuntu:
 
         ```toml
         [[runners]]
-         name = "docker"
-         url = "https://example.com/"
-         token = "TOKEN"
-         executor = "docker"
+          name = "docker"
+          url = "https://example.com/"
+          token = "TOKEN"
+          executor = "docker"
 
-         [runners.docker]
-           image = "ubuntu:latest"
+          # Copy and install CA certificate before each job
+          pre_build_script = """
+          apt-get update -y > /dev/null
+          apt-get install -y ca-certificates > /dev/null
 
-           # Add path to your ca.crt file in the volumes list
-           volumes = ["/cache", "/path/to-ca-cert-dir/ca.crt:/etc/gitlab-runner/certs/ca.crt:ro"]
+          cp /etc/gitlab-runner/certs/ca.crt /usr/local/share/ca-certificates/ca.crt
+          update-ca-certificates --fresh > /dev/null
+          """
         ```
 
-1. **Linux-only**: Use the mapped file (e.g `ca.crt`) in a [`pre_build_script`](advanced-configuration.md#the-runners-section) that:
-    1. Copies it to `/usr/local/share/ca-certificates/ca.crt` inside the Docker container.
-    1. Installs it by running `update-ca-certificates --fresh`. For example (commands
-       vary based on the distribution you're using):
+      - On Alpine:
 
-        - On Ubuntu:
+        ```toml
+        [[runners]]
+          name = "docker"
+          url = "https://example.com/"
+          token = "TOKEN"
+          executor = "docker"
 
-            ```toml
-            [[runners]]
-              name = "docker"
-              url = "https://example.com/"
-              token = "TOKEN"
-              executor = "docker"
+          # Copy and install CA certificate before each job
+          pre_build_script = """
+          apk update >/dev/null
+          apk add ca-certificates > /dev/null
+          rm -rf /var/cache/apk/*
 
-              # Copy and install CA certificate before each job
-              pre_build_script = """
-              apt-get update -y > /dev/null
-              apt-get install -y ca-certificates > /dev/null
-
-              cp /etc/gitlab-runner/certs/ca.crt /usr/local/share/ca-certificates/ca.crt
-              update-ca-certificates --fresh > /dev/null
-              """
-            ```
-
-        - On Alpine:
-
-            ```toml
-            [[runners]]
-              name = "docker"
-              url = "https://example.com/"
-              token = "TOKEN"
-              executor = "docker"
-
-              # Copy and install CA certificate before each job
-              pre_build_script = """
-              apk update >/dev/null
-              apk add ca-certificates > /dev/null
-              rm -rf /var/cache/apk/*
-
-              cp /etc/gitlab-runner/certs/ca.crt /usr/local/share/ca-certificates/ca.crt
-              update-ca-certificates --fresh > /dev/null
-              """
-            ```
+          cp /etc/gitlab-runner/certs/ca.crt /usr/local/share/ca-certificates/ca.crt
+          update-ca-certificates --fresh > /dev/null
+          """
+        ```
 
 If you just need the GitLab server CA cert that can be used, you can retrieve it from the file stored in the `CI_SERVER_TLS_CA_FILE` variable:
 
@@ -201,8 +205,6 @@ curl --cacert "${CI_SERVER_TLS_CA_FILE}"  ${URL} -o ${FILE}
 ```
 
 ### Trusting the certificate for the other CI/CD stages
-
-> [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/3371) in GitLab 13.3.
 
 You can map a certificate file to `/etc/gitlab-runner/certs/ca.crt` on Linux,
 or `C:\GitLab-Runner\certs\ca.crt` on Windows.
@@ -213,35 +215,35 @@ when performing operations like cloning and uploading artifacts, for example.
 
 - **Linux**:
 
-    ```toml
-    [[runners]]
-     name = "docker"
-     url = "https://example.com/"
-     token = "TOKEN"
-     executor = "docker"
+  ```toml
+  [[runners]]
+    name = "docker"
+    url = "https://example.com/"
+    token = "TOKEN"
+    executor = "docker"
 
-     [runners.docker]
-       image = "ubuntu:latest"
+    [runners.docker]
+      image = "ubuntu:latest"
 
-       # Add path to your ca.crt file in the volumes list
-       volumes = ["/cache", "/path/to-ca-cert-dir/ca.crt:/etc/gitlab-runner/certs/ca.crt:ro"]
-    ```
+      # Add path to your ca.crt file in the volumes list
+      volumes = ["/cache", "/path/to-ca-cert-dir/ca.crt:/etc/gitlab-runner/certs/ca.crt:ro"]
+  ```
 
 - **Windows**:
 
-    ```toml
-    [[runners]]
-     name = "docker"
-     url = "https://example.com/"
-     token = "TOKEN"
-     executor = "docker"
+  ```toml
+  [[runners]]
+    name = "docker"
+    url = "https://example.com/"
+    token = "TOKEN"
+    executor = "docker"
 
-     [runners.docker]
-       image = "mcr.microsoft.com/windows/servercore:21H2"
+    [runners.docker]
+      image = "mcr.microsoft.com/windows/servercore:21H2"
 
-       # Add directory holding your ca.crt file in the volumes list
-       volumes = ["c:\\cache", "c:\\path\\to-ca-cert-dir:C:\\GitLab-Runner\\certs:ro"]
-    ```
+      # Add directory holding your ca.crt file in the volumes list
+      volumes = ["c:\\cache", "c:\\path\\to-ca-cert-dir:C:\\GitLab-Runner\\certs:ro"]
+  ```
 
 #### Kubernetes
 
@@ -293,9 +295,42 @@ documentation.
 
 In addition, you can use the [`tlsctl`](https://gitlab.com/gitlab-org/ci-cd/runner-tools/tlsctl) tool to debug GitLab certificates from the Runner's end.
 
+<!-- markdownlint-disable line-length -->
+
 ### `x509: certificate signed by unknown authority` while trying to pull executor images from private registry
 
 This error occurs when the Docker host or Kubernetes node where the runner schedules the
 executors does not trust the certificate used by the private registry. To fix the error,
-add the relevant root certificate authority certificate to the system's trust store based
-on your operating system.
+add the relevant root certificate authority or certificate chain to the system's trust store
+and restart the container service.
+
+If you're on Ubuntu or Alpine, run the following commands:
+
+```shell
+cp ca.crt /usr/local/share/ca-certificates/ca.crt
+update-ca-certificates
+systemctl restart docker.service
+```
+
+If you're using any operating system other than Ubuntu or Alpine, read your
+operating system's documentation to find appropriate commands to install
+the trusted certificate.
+
+Depending on your version of GitLab Runner and the Docker host environment,
+you might also have to disable the `FF_RESOLVE_FULL_TLS_CHAIN` feature flag.
+
+<!-- markdownlint-enable line-length -->
+
+### `apt-get: not found` errors in jobs
+
+The [`pre_build_script`](advanced-configuration.md#the-runners-section) commands are executed
+before every job a runner executes. If you add commands that are specific to certain distributions,
+like `apk` or `apt-get` when you install a certificate for user scripts, your CI jobs might fail
+if they use [images](https://docs.gitlab.com/ee/ci/yaml/#image) based on different distributions.
+
+For example, if some of your CI jobs run Ubuntu-based images and some run Alpine-based images and you add
+Ubuntu commands, the `apt-get: not found` error occurs in jobs with Alpine-based
+images. To resolve this, either:
+
+- Write your `pre_build_script` so that it is distribution-agnostic.
+- Use [tags](https://docs.gitlab.com/ee/ci/yaml/#tags) to ensure runners only pick up jobs with compatible images.

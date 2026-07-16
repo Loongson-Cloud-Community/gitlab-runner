@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
@@ -160,6 +161,8 @@ func (c *configOptions) loadConfig() error {
 	c.config = config
 	for _, runnerCfg := range c.config.Runners {
 		runnerCfg.SystemIDState = systemIDState
+		runnerCfg.ConfigLoadedAt = time.Now()
+		runnerCfg.ConfigDir = filepath.Dir(c.ConfigFile)
 	}
 
 	c.loadedSystemIDState = systemIDState
@@ -229,17 +232,33 @@ func (c *configOptions) RunnerByToken(token string) (*common.RunnerConfig, error
 }
 
 func (c *configOptions) RunnerByURLAndID(url string, id int64) (*common.RunnerConfig, error) {
-	if c.config == nil {
+	config := c.getConfig()
+	if config == nil {
 		return nil, fmt.Errorf("config has not been loaded")
 	}
 
-	for _, runner := range c.config.Runners {
+	for _, runner := range config.Runners {
 		if runner.URL == url && runner.ID == id {
 			return runner, nil
 		}
 	}
 
 	return nil, fmt.Errorf("could not find a runner with the URL %q and ID %d", url, id)
+}
+
+func (c *configOptions) RunnerByNameAndToken(name string, token string) (*common.RunnerConfig, error) {
+	config := c.getConfig()
+	if config == nil {
+		return nil, fmt.Errorf("config has not been loaded")
+	}
+
+	for _, runner := range config.Runners {
+		if runner.Name == name && runner.Token == token {
+			return runner, nil
+		}
+	}
+
+	return nil, fmt.Errorf("could not find a runner with the Name '%s' and Token '%s'", name, token)
 }
 
 type configOptionsWithListenAddress struct {

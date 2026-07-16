@@ -1,7 +1,7 @@
+//nolint:goconst
 package common
 
 import (
-	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -15,9 +15,8 @@ import (
 	"path"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
-
-	"github.com/tevino/abool"
 )
 
 const (
@@ -42,12 +41,8 @@ const (
 
 var (
 	gitLabComChain        string
-	gitLabComChainFetched *abool.AtomicBool
+	gitLabComChainFetched atomic.Bool
 )
-
-func init() {
-	gitLabComChainFetched = abool.New()
-}
 
 func GetGitInfo(url string) GitInfo {
 	return GitInfo{
@@ -152,7 +147,7 @@ func GetRemoteFailingMultistepBuild(failingStepName StepName) (JobResponse, erro
 
 	for i, step := range jobResponse.Steps {
 		if step.Name == failingStepName {
-			jobResponse.Steps[i].Script = append(step.Script, "exit 1")
+			jobResponse.Steps[i].Script = append(step.Script, "exit 1") //nolint:gocritic
 		}
 	}
 
@@ -194,9 +189,6 @@ func getShellPrintVars(shell string, vars ...string) []string {
 	var fmtStr string
 
 	switch shell {
-	case "cmd":
-		// Using double %% so % is escaped in fmt.
-		fmtStr = "echo %s=%%%s%%"
 	case "powershell", "pwsh":
 		fmtStr = "echo %s=$env:%s"
 	default:
@@ -248,45 +240,45 @@ func GetRemoteLongRunningBuild() (JobResponse, error) {
 	return GetRemoteBuildResponse("sleep 3600")
 }
 
-func GetRemoteLongRunningBuildCMD() (JobResponse, error) {
-	// Can't use TIMEOUT since it requires input redirection,
-	// https://knowledge.broadcom.com/external/article/29524/the-timeout-command-in-batch-script-job.html
-	return GetLocalBuildResponse("ping 127.0.0.1 -n 3600 > nul")
-}
+func GetRemoteLongRunningBuildWithAfterScript(shell string) (JobResponse, error) {
+	var jobResponse JobResponse
+	var err error
 
-func GetRemoteLongRunningBuildWithAfterScript() (JobResponse, error) {
-	jobResponse, err := GetRemoteLongRunningBuild()
+	jobResponse, err = GetRemoteLongRunningBuild()
 	if err != nil {
 		return JobResponse{}, err
 	}
 
-	addAfterScript(&jobResponse)
-
-	return jobResponse, nil
-}
-
-func GetRemoteLongRunningBuildWithAfterScriptCMD() (JobResponse, error) {
-	jobResponse, err := GetRemoteLongRunningBuildCMD()
-	if err != nil {
-		return JobResponse{}, err
-	}
-
-	addAfterScript(&jobResponse)
-
-	return jobResponse, nil
-}
-
-func addAfterScript(jobResponse *JobResponse) {
-	jobResponse.Steps = append(
-		jobResponse.Steps,
-		Step{
+	switch shell {
+	default:
+		jobResponse.Steps = append(jobResponse.Steps, Step{
 			Name: StepNameAfterScript,
 			Script: []string{
-				"echo Hello World from after_script",
+				"echo \"Hello World from after_script\"",
+				"echo \"job status $CI_JOB_STATUS\"",
 			},
-			When: StepWhenAlways,
-		},
-	)
+		})
+
+	case "pwsh":
+		jobResponse.Steps = append(jobResponse.Steps, Step{
+			Name: StepNameAfterScript,
+			Script: []string{
+				"echo \"Hello World from after_script\"",
+				"echo \"job status $env:CI_JOB_STATUS\"",
+			},
+		})
+
+	case "cmd":
+		jobResponse.Steps = append(jobResponse.Steps, Step{
+			Name: StepNameAfterScript,
+			Script: []string{
+				"echo \"Hello World from after_script\"",
+				"echo \"job status %CI_JOB_STATUS%\"",
+			},
+		})
+	}
+
+	return jobResponse, nil
 }
 
 func GetMultilineBashBuild() (JobResponse, error) {
@@ -298,12 +290,6 @@ fi
 
 func GetMultilineBashBuildPowerShell() (JobResponse, error) {
 	return GetRemoteBuildResponse("if (0 -eq 0) {\n\recho \"Hello World\"\n\r}")
-}
-
-func GetMultilineBashBuildCmd() (JobResponse, error) {
-	return GetRemoteBuildResponse(`IF 0==0 (
-  echo Hello World
-)`)
 }
 
 func GetRemoteBrokenTLSBuild() (JobResponse, error) {
@@ -441,7 +427,7 @@ func buildSnakeOilCert() (string, error) {
 }
 
 func getGitLabComTLSChain() (string, error) {
-	if gitLabComChainFetched.IsSet() {
+	if gitLabComChainFetched.Load() {
 		return gitLabComChain, nil
 	}
 
@@ -451,7 +437,7 @@ func getGitLabComTLSChain() (string, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	var buff bytes.Buffer
+	var buff strings.Builder
 	for _, certs := range resp.TLS.VerifiedChains {
 		for _, cert := range certs {
 			err = pem.Encode(&buff, &pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
@@ -462,7 +448,7 @@ func getGitLabComTLSChain() (string, error) {
 	}
 
 	gitLabComChain = buff.String()
-	gitLabComChainFetched.Set()
+	gitLabComChainFetched.Store(true)
 
 	return gitLabComChain, nil
 }

@@ -21,33 +21,37 @@ const (
 	DefaultArchs  = "amd64"
 
 	runnerHomeDir = "dockerfiles/runner"
+	ubiFipsFlavor = "ubi-fips"
 )
 
 var (
 	runnerImageName = env.NewDefault("RUNNER_IMAGE_NAME", "")
 
-	dockerMachineVersion       = env.NewDefault("DOCKER_MACHINE_VERSION", "v0.16.2-gitlab.23")
-	dockerMachineAmd64Checksum = env.NewDefault("DOCKER_MACHINE_AMD64_CHECKSUM", "99043581ef46b7a78417a8137d6b62f535620bf970b10ae36d510d152675da98")
-	dockerMachineArm64Checksum = env.NewDefault("DOCKER_MACHINE_ARM64_CHECKSUM", "378b735a90cb4abe4be34ebfffa76ddadcee4664fd7fdf1e38cb526745376ef5")
+	dockerMachineVersion       = env.NewDefault("DOCKER_MACHINE_VERSION", "v0.16.2-gitlab.29")
+	dockerMachineAmd64Checksum = env.NewDefault("DOCKER_MACHINE_AMD64_CHECKSUM", "37a04553079f97d7540033426cbeb9075a70758d39234fe14a896c0354f4acca")
+	dockerMachineArm64Checksum = env.NewDefault("DOCKER_MACHINE_ARM64_CHECKSUM", "97f82859f3ca74a9a821477210393d90d128a2f1e1edad383509864dbe34ef41")
 	// s390x and ppc64le are not being released
 	dockerMachineS390xChecksum   = env.New("DOCKER_MACHINE_S390X_CHECKSUM")
 	dockerMachinePpc64leChecksum = env.New("DOCKER_MACHINE_PPC64LE_CHECKSUM")
 
-	dumbInitVersion         = env.NewDefault("DUMB_INIT_VERSION", "1.2.2")
-	dumbInitAmd64Checksum   = env.NewDefault("DUMB_INIT_AMD64_CHECKSUM", "37f2c1f0372a45554f1b89924fbb134fc24c3756efaedf11e07f599494e0eff9")
-	dumbInitArm64Checksum   = env.NewDefault("DUMB_INIT_ARM64_CHECKSUM", "45b1bbf56cc03edda81e4220535a025bfe3ed6e93562222b9be4471005b3eeb3")
-	dumbInitS390xChecksum   = env.NewDefault("DUMB_INIT_S390X_CHECKSUM", "8b3808c3c06d008b8f2eeb2789c7c99e0450b678d94fb50fd446b8f6a22e3a9d")
-	dumbInitPpc64leChecksum = env.NewDefault("DUMB_INIT_PPC64LE_CHECKSUM", "88b02a3bd014e4c30d8d54389597adc4f5a36d1d6b49200b5a4f6a71026c2246")
+	dumbInitVersion         = env.NewDefault("DUMB_INIT_VERSION", "1.2.5")
+	dumbInitAmd64Checksum   = env.NewDefault("DUMB_INIT_AMD64_CHECKSUM", "e874b55f3279ca41415d290c512a7ba9d08f98041b28ae7c2acb19a545f1c4df")
+	dumbInitArm64Checksum   = env.NewDefault("DUMB_INIT_ARM64_CHECKSUM", "b7d648f97154a99c539b63c55979cd29f005f88430fb383007fe3458340b795e")
+	dumbInitS390xChecksum   = env.NewDefault("DUMB_INIT_S390X_CHECKSUM", "47e4601b152fc6dcb1891e66c30ecc62a2939fd7ffd1515a7c30f281cfec53b7")
+	dumbInitPpc64leChecksum = env.NewDefault("DUMB_INIT_PPC64LE_CHECKSUM", "3d15e80e29f0f4fa1fc686b00613a2220bc37e83a35283d4b4cca1fbd0a5609f")
 
 	gitLfsVersion = env.NewDefault("GIT_LFS_VERSION", "3.4.0")
 
 	ubuntuVersion    = env.NewDefault("UBUNTU_VERSION", "20.04")
-	alpine315Version = env.NewDefault("ALPINE_315_VERSION", "3.15.8")
 	alpine316Version = env.NewDefault("ALPINE_316_VERSION", "3.16.5")
 	alpine317Version = env.NewDefault("ALPINE_317_VERSION", "3.17.3")
 	alpine318Version = env.NewDefault("ALPINE_318_VERSION", "3.18.2")
-	ubiFIPSBaseImage = env.NewDefault("UBI_FIPS_BASE_IMAGE", "registry.gitlab.com/gitlab-org/gitlab-runner/ubi-fips-base")
-	ubiFIPSVersion   = env.NewDefault("UBI_FIPS_VERSION", "8.8-860")
+	alpine319Version = env.NewDefault("ALPINE_319_VERSION", "3.19.0")
+
+	ubiFIPSBaseImage  = env.NewDefault("UBI_FIPS_BASE_IMAGE", "registry.gitlab.com/gitlab-org/gitlab-runner/ubi-fips-base")
+	ubiFIPSVersion    = env.NewDefault("UBI_FIPS_VERSION", "9.4-15")
+	ubiMinimalImage   = env.NewDefault("UBI_MINIMAL_IMAGE", "redhat/ubi9-minimal")
+	ubiMinimalVersion = env.NewDefault("UBI_MINIMAL_VERSION", "9.4-1227")
 
 	buildxRetry = env.NewDefault("RUNNER_IMAGES_DOCKER_BUILDX_RETRY", "0")
 )
@@ -58,7 +62,7 @@ var checksumsFiles = map[string]string{
 }
 
 var flavorAliases = map[string][]string{
-	"alpine3.18": {"alpine", "alpine3.18"},
+	"alpine3.19": {"alpine", "alpine3.19"},
 }
 
 type buildRunnerParams struct {
@@ -111,12 +115,14 @@ func AssembleBuildRunner(flavor, targetArchs string) build.TargetBlueprint[runne
 		dumbInitVersion,
 		gitLfsVersion,
 		ubuntuVersion,
-		alpine315Version,
 		alpine316Version,
 		alpine317Version,
 		alpine318Version,
+		alpine319Version,
 		ubiFIPSBaseImage,
 		ubiFIPSVersion,
+		ubiMinimalImage,
+		ubiMinimalVersion,
 		dockerMachineAmd64Checksum,
 		dockerMachineArm64Checksum,
 		dockerMachineS390xChecksum,
@@ -163,12 +169,12 @@ func BuildRunner(blueprint build.TargetBlueprint[runnerImageFileDependency, buil
 
 	baseImagesFlavor := map[string]string{
 		"ubuntu":        fmt.Sprintf("ubuntu:%s", blueprint.Env().Value(ubuntuVersion)),
-		"alpine3.15":    fmt.Sprintf("alpine:%s", blueprint.Env().Value(alpine315Version)),
 		"alpine3.16":    fmt.Sprintf("alpine:%s", blueprint.Env().Value(alpine316Version)),
 		"alpine3.17":    fmt.Sprintf("alpine:%s", blueprint.Env().Value(alpine317Version)),
 		"alpine3.18":    fmt.Sprintf("alpine:%s", blueprint.Env().Value(alpine318Version)),
+		"alpine3.19":    fmt.Sprintf("alpine:%s", blueprint.Env().Value(alpine319Version)),
 		"alpine-latest": "alpine:latest",
-		"ubi-fips": fmt.Sprintf(
+		ubiFipsFlavor: fmt.Sprintf(
 			"%s:%s",
 			blueprint.Env().Value(ubiFIPSBaseImage),
 			blueprint.Env().Value(ubiFIPSVersion),
@@ -249,9 +255,9 @@ func assembleDependencies(flavor string, archs []string) []runnerImageFileDepend
 	}
 
 	copyMap := map[string][]string{
-		"ubuntu":   installDeps,
-		"alpine":   installDeps,
-		"ubi-fips": installDeps,
+		"ubuntu":      installDeps,
+		"alpine":      installDeps,
+		ubiFipsFlavor: installDeps,
 	}
 
 	for _, arch := range archs {
@@ -262,21 +268,23 @@ func assembleDependencies(flavor string, archs []string) []runnerImageFileDepend
 
 		checksumsFile := filepath.Join(runnerHomeDir, fmt.Sprintf("checksums-%s", arch))
 
-		copyMap["ubuntu"] = append(
-			copyMap["ubuntu"],
-			checksumsFile,
-			fmt.Sprintf("out/deb/gitlab-runner_%s.deb", debArch),
-		)
+		if flavor != ubiFipsFlavor {
+			copyMap["ubuntu"] = append(
+				copyMap["ubuntu"],
+				checksumsFile,
+				fmt.Sprintf("out/deb/gitlab-runner_%s.deb", debArch),
+			)
 
-		copyMap["alpine"] = append(
-			copyMap["alpine"],
-			checksumsFile,
-			fmt.Sprintf("out/binaries/gitlab-runner-linux-%s", arch),
-		)
+			copyMap["alpine"] = append(
+				copyMap["alpine"],
+				checksumsFile,
+				fmt.Sprintf("out/binaries/gitlab-runner-linux-%s", arch),
+			)
+		}
 
-		if flavor == "ubi-fips" && arch == "amd64" {
-			copyMap["ubi-fips"] = append(
-				copyMap["ubi-fips"],
+		if flavor == ubiFipsFlavor && arch == "amd64" {
+			copyMap[ubiFipsFlavor] = append(
+				copyMap[ubiFipsFlavor],
 				checksumsFile,
 				fmt.Sprintf("out/binaries/gitlab-runner-linux-%s-fips", arch),
 				fmt.Sprintf("out/rpm/gitlab-runner_%s-fips.rpm", arch),
@@ -335,9 +343,12 @@ func buildx(
 	}
 
 	fmt.Printf("Buildx builder will retry failed builds %d times\n", env.Int(buildxRetry))
-	return retry.New(func() error {
-		return builder.Buildx(append([]string{"build"}, args...)...)
-	}).WithMaxTries(env.Int(buildxRetry)).WithStdout().Run()
+	return retry.NewNoValue(
+		retry.New().WithMaxTries(env.Int(buildxRetry)).WithStdout(),
+		func() error {
+			return builder.Buildx(append([]string{"build"}, args...)...)
+		},
+	).Run()
 }
 
 func buildxArgs(
@@ -348,6 +359,7 @@ func buildxArgs(
 	env := blueprint.Env()
 	args := []string{
 		"--build-arg", fmt.Sprintf("BASE_IMAGE=%s", baseImage),
+		"--build-arg", fmt.Sprintf("UBI_MINIMAL_IMAGE=%s", fmt.Sprintf("%s:%s", env.Value(ubiMinimalImage), env.Value(ubiMinimalVersion))),
 		"--build-arg", fmt.Sprintf("DOCKER_MACHINE_VERSION=%s", env.Value(dockerMachineVersion)),
 		"--build-arg", fmt.Sprintf("DUMB_INIT_VERSION=%s", env.Value(dumbInitVersion)),
 		"--build-arg", fmt.Sprintf("GIT_LFS_VERSION=%s", env.Value(gitLfsVersion)),
@@ -384,7 +396,10 @@ func tags(baseImages []string, registryImage, imageName, refTag string) []string
 	}
 
 	for _, base := range baseImages {
-		tags = append(tags, fmt.Sprintf("%s:%s-%s", image, base, refTag))
+		tags = append(tags,
+			fmt.Sprintf("%s:%s-%s", image, base, refTag),
+			fmt.Sprintf("%s:%s-%s", image, base, build.Revision()),
+		)
 		if base == DefaultFlavor {
 			tags = append(tags, fmt.Sprintf("%s:%s", image, refTag))
 		}

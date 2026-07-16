@@ -54,17 +54,21 @@ const (
 	backOffDelayJitter = true
 )
 
+type Option = func(c *client) error
+
 type client struct {
 	http.Client
-	url             *url.URL
-	caFile          string
-	certFile        string
-	keyFile         string
-	caData          []byte
-	updateTime      time.Time
-	lastUpdate      string
-	requestBackOffs map[string]*backoff.Backoff
-	lock            sync.Mutex
+	url              *url.URL
+	caFile           string
+	certFile         string
+	keyFile          string
+	caData           []byte
+	updateTime       time.Time
+	lastIdleRefresh  time.Time
+	lastUpdate       string
+	requestBackOffs  map[string]*backoff.Backoff
+	connectionMaxAge time.Duration
+	lock             sync.Mutex
 
 	requester requester
 }
@@ -80,7 +84,7 @@ func (n *client) getLastUpdate() string {
 }
 
 func (n *client) setLastUpdate(headers http.Header) {
-	if lu := headers.Get("X-GitLab-Last-Update"); len(lu) > 0 {
+	if lu := headers.Get("X-GitLab-Last-Update"); lu != "" {
 		n.lastUpdate = lu
 	}
 }
@@ -104,8 +108,36 @@ func (n *client) ensureTLSConfig() {
 	// create or update transport
 	if n.Transport == nil {
 		n.updateTime = time.Now()
+		n.lastIdleRefresh = time.Now()
 		n.createTransport()
 	}
+}
+
+// To ensure long-lived TLS connections pick up rotated certificates
+// and to ensure load balancers distribute connections evenly, limit
+// the age of a connection to 15 minutes. Go has an upstream proposal
+// to do this in https://github.com/golang/go/issues/54429, but this
+// feature is not yet available.
+func (n *client) ensureTransportMaxAge() {
+	if n.connectionMaxAge == 0 {
+		return
+	}
+
+	if n.Transport == nil {
+		return
+	}
+
+	elapsed := time.Since(n.lastIdleRefresh)
+	if elapsed <= n.connectionMaxAge {
+		return
+	}
+
+	logrus.WithFields(logrus.Fields{
+		"elapsed_s": elapsed.Seconds(),
+		"max_age_s": n.connectionMaxAge.Seconds(),
+	}).Debug("Closing idle connections")
+	n.CloseIdleConnections()
+	n.lastIdleRefresh = time.Now()
 }
 
 func (n *client) addTLSCA(tlsConfig *tls.Config) {
@@ -250,6 +282,7 @@ func (n *client) do(
 	}
 
 	n.ensureTLSConfig()
+	n.ensureTransportMaxAge()
 
 	res, err := n.requester.Do(req)
 	if err != nil {
@@ -359,7 +392,7 @@ func (n *client) doJSONWithPAT(
 		headers.Set(common.Accept, jsonMimeType)
 	}
 	if pat != "" {
-		headers.Set("PRIVATE-TOKEN", pat)
+		headers.Set(common.PrivateToken, pat)
 	}
 
 	res, err := n.do(ctx, uri, method, body, jsonMimeType, headers)
@@ -529,7 +562,14 @@ func (n *client) findCertificate(certificate *string, base string, name string) 
 	}
 }
 
-func newClient(requestCredentials requestCredentials) (*client, error) {
+func WithMaxAge(connectionMaxAge time.Duration) Option {
+	return func(c *client) error {
+		c.connectionMaxAge = connectionMaxAge
+		return nil
+	}
+}
+
+func newClient(requestCredentials requestCredentials, options ...Option) (*client, error) {
 	url, err := url.Parse(fixCIURL(requestCredentials.GetURL()) + "/api/v4/")
 	if err != nil {
 		return nil, err
@@ -553,6 +593,13 @@ func newClient(requestCredentials requestCredentials) (*client, error) {
 		c.findCertificate(&c.caFile, CertificateDirectory, host+".crt")
 		c.findCertificate(&c.certFile, CertificateDirectory, host+".auth.crt")
 		c.findCertificate(&c.keyFile, CertificateDirectory, host+".auth.key")
+	}
+
+	for _, o := range options {
+		err := o(c)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return c, nil

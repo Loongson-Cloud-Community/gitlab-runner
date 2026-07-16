@@ -4,7 +4,11 @@ group: Runner
 info: To determine the technical writer assigned to the Stage/Group associated with this page, see https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
 ---
 
-# Executors **(FREE ALL)**
+# Executors
+
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** GitLab.com, Self-managed
 
 GitLab Runner implements a number of executors that can be used to run your
 builds in different environments.
@@ -20,10 +24,10 @@ GitLab Runner provides the following executors:
 - [Parallels](parallels.md)
 - [VirtualBox](virtualbox.md)
 - [Docker](docker.md)
-- [Docker Autoscaler (Beta)](docker_autoscaler.md)
+- [Docker Autoscaler](docker_autoscaler.md)
 - [Docker Machine (auto-scaling)](docker_machine.md)
-- [Kubernetes](kubernetes.md)
-- [Instance (Beta)](instance.md)
+- [Kubernetes](../executors/kubernetes/index.md)
+- [Instance](instance.md)
 - [Custom](custom.md)
 
 These executors are locked and we are no longer developing or accepting
@@ -125,7 +129,6 @@ Supported features by different executors:
 | Executor                                     | SSH  | Shell   |VirtualBox  | Parallels | Docker | Kubernetes | Custom |
 |:---------------------------------------------|:----:|:-------:|:----------:|:---------:|:------:|:----------:|:------:|
 | Secure Variables                             | ✓    | ✓       | ✓          | ✓         | ✓      | ✓          | ✓      |
-| GitLab Runner Exec command                   | ✗    | ✓       | ✗          | ✗         | ✓      | ✓          | ✓      |
 | `.gitlab-ci.yml`: image                      | ✗    | ✗       | ✓ (1)      | ✓ (1)     | ✓      | ✓          | ✓ (via [`$CUSTOM_ENV_CI_JOB_IMAGE`](custom.md#stages))      |
 | `.gitlab-ci.yml`: services                   | ✗    | ✗       | ✗          | ✗         | ✓      | ✓          | ✓      |
 | `.gitlab-ci.yml`: cache                      | ✓    | ✓       | ✓          | ✓         | ✓      | ✓          | ✓      |

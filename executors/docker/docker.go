@@ -20,9 +20,11 @@ import (
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/api/types/system"
 	"github.com/docker/docker/client"
 	"github.com/docker/docker/errdefs"
 	"github.com/docker/docker/pkg/stdcopy"
+	"github.com/hashicorp/go-version"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/sirupsen/logrus"
 
@@ -85,7 +87,8 @@ type executor struct {
 	client                    docker.Client
 	volumeParser              parser.Parser
 	newVolumePermissionSetter func() (permission.Setter, error)
-	info                      types.Info
+	info                      system.Info
+	serverAPIVersion          *version.Version
 	waiter                    wait.KillWaiter
 
 	temporary        []string // IDs of containers that should be removed
@@ -111,6 +114,8 @@ type executor struct {
 
 	tunnelClient executors.Client
 }
+
+var version1_44 = version.Must(version.NewVersion("1.44"))
 
 func init() {
 	runner, err := os.Executable()
@@ -378,7 +383,6 @@ func (e *executor) isInPrivilegedServiceList(serviceDefinition common.Image) boo
 	return isInAllowedPrivilegedImages(serviceDefinition.Name, e.Config.Docker.AllowedPrivilegedServices)
 }
 
-//nolint:funlen
 func (e *executor) createService(
 	serviceIndex int,
 	service, version, image string,
@@ -386,14 +390,21 @@ func (e *executor) createService(
 	linkNames []string,
 ) (*types.Container, error) {
 	if service == "" {
-		return nil, fmt.Errorf("invalid service name: %s", definition.Name)
+		return nil, common.MakeBuildError("invalid service image name: %s", definition.Name)
 	}
 
 	if e.volumesManager == nil {
 		return nil, errVolumesManagerUndefined
 	}
 
-	e.BuildLogger.Println("Starting service", service+":"+version, "...")
+	var serviceName string
+	if strings.HasPrefix(version, "@sha256") {
+		serviceName = fmt.Sprintf("%s%s...", service, version) // service@digest
+	} else {
+		serviceName = fmt.Sprintf("%s:%s...", service, version) // service:version
+	}
+
+	e.BuildLogger.Println("Starting service", serviceName)
 	serviceImage, err := e.pullManager.GetDockerImage(image, definition.ExecutorOptions.Docker, definition.PullPolicies)
 	if err != nil {
 		return nil, err
@@ -405,35 +416,20 @@ func (e *executor) createService(
 	// this will fail potentially some builds if there's name collision
 	_ = e.removeContainer(e.Context, containerName)
 
-	labels := map[string]string{
-		"type":            labelServiceType,
-		"service":         service,
-		"service.version": version,
+	config := e.createServiceContainerConfig(service, version, serviceImage.ID, definition)
+
+	hostConfig, err := e.createHostConfigForService()
+	if err != nil {
+		return nil, err
 	}
 
-	config := &container.Config{
-		Image:  serviceImage.ID,
-		Labels: e.labeler.Labels(labels),
-		Env:    e.getServiceVariables(definition),
-	}
-
-	if len(definition.Command) > 0 {
-		config.Cmd = definition.Command
-	}
-	config.Entrypoint = e.overwriteEntrypoint(&definition)
-	config.User = definition.ExecutorOptions.Docker.User
-	hostConfig := e.createHostConfigForService()
 	hostConfig.Privileged = hostConfig.Privileged && e.isInPrivilegedServiceList(definition)
-
 	if e.Build.IsFeatureFlagOn(featureflags.UseInitWithDockerExecutor) {
 		hostConfig.Init = &useInit
 	}
 
+	platform := platformForImage(serviceImage, definition.ExecutorOptions)
 	networkConfig := e.networkConfig(linkNames)
-	var platform *v1.Platform
-	if definition.ExecutorOptions.Docker.Platform != "" {
-		platform = platformForImage(*serviceImage)
-	}
 
 	e.BuildLogger.Debugln("Creating service container", containerName, "...")
 	resp, err := e.client.ContainerCreate(e.Context, config, hostConfig, networkConfig, platform, containerName)
@@ -442,7 +438,7 @@ func (e *executor) createService(
 	}
 
 	e.BuildLogger.Debugln(fmt.Sprintf("Starting service container %s (%s)...", containerName, resp.ID))
-	err = e.client.ContainerStart(e.Context, resp.ID, types.ContainerStartOptions{})
+	err = e.client.ContainerStart(e.Context, resp.ID, container.StartOptions{})
 	if err != nil {
 		e.temporary = append(e.temporary, resp.ID)
 		return nil, err
@@ -451,7 +447,11 @@ func (e *executor) createService(
 	return fakeContainer(resp.ID, containerName), nil
 }
 
-func platformForImage(image types.ImageInspect) *v1.Platform {
+func platformForImage(image *types.ImageInspect, opts common.ImageExecutorOptions) *v1.Platform {
+	if image == nil || opts.Docker.Platform == "" {
+		return nil
+	}
+
 	return &v1.Platform{
 		Architecture: image.Architecture,
 		OS:           image.Os,
@@ -460,13 +460,27 @@ func platformForImage(image types.ImageInspect) *v1.Platform {
 	}
 }
 
-func (e *executor) createHostConfigForService() *container.HostConfig {
+func (e *executor) createHostConfigForService() (*container.HostConfig, error) {
 	privileged := e.Config.Docker.Privileged
 	if e.Config.Docker.ServicesPrivileged != nil {
 		privileged = *e.Config.Docker.ServicesPrivileged
 	}
 
+	nanoCPUs, err := e.Config.Docker.GetServiceNanoCPUs()
+	if err != nil {
+		return nil, fmt.Errorf("service nano cpus: %w", err)
+	}
+
 	return &container.HostConfig{
+		Resources: container.Resources{
+			Memory:            e.Config.Docker.GetServiceMemory(),
+			MemorySwap:        e.Config.Docker.GetServiceMemorySwap(),
+			MemoryReservation: e.Config.Docker.GetServiceMemoryReservation(),
+			CgroupParent:      e.Config.Docker.ServiceCgroupParent,
+			CpusetCpus:        e.Config.Docker.ServiceCPUSetCPUs,
+			CPUShares:         e.Config.Docker.ServiceCPUShares,
+			NanoCPUs:          nanoCPUs,
+		},
 		DNS:           e.Config.Docker.DNS,
 		DNSSearch:     e.Config.Docker.DNSSearch,
 		RestartPolicy: neverRestartPolicy,
@@ -482,10 +496,65 @@ func (e *executor) createHostConfigForService() *container.HostConfig {
 		LogConfig: container.LogConfig{
 			Type: "json-file",
 		},
+	}, nil
+}
+
+func (e *executor) createServiceContainerConfig(
+	service, version, serviceImageID string,
+	definition common.Image,
+) *container.Config {
+	labels := map[string]string{
+		"type":            labelServiceType,
+		"service":         service,
+		"service.version": version,
 	}
+
+	config := &container.Config{
+		Image:  serviceImageID,
+		Labels: e.labeler.Labels(labels),
+		Env:    e.getServiceVariables(definition),
+	}
+
+	if len(definition.Command) > 0 {
+		config.Cmd = definition.Command
+	}
+	config.Entrypoint = e.overwriteEntrypoint(&definition)
+	config.User = definition.ExecutorOptions.Docker.User
+
+	return config
 }
 
 func (e *executor) networkConfig(aliases []string) *network.NetworkingConfig {
+	// setting a container's mac-address changed in API version 1.44
+	if e.serverAPIVersion.LessThan(version1_44) {
+		return e.networkConfigLegacy(aliases)
+	}
+
+	nm := string(e.networkMode)
+	nc := network.NetworkingConfig{}
+
+	if nm == "" {
+		// docker defaults to using "bridge" network driver if none was specified.
+		nc.EndpointsConfig = map[string]*network.EndpointSettings{
+			"bridge": {MacAddress: e.Config.Docker.MacAddress},
+		}
+		return &nc
+	}
+
+	nc.EndpointsConfig = map[string]*network.EndpointSettings{
+		nm: {MacAddress: e.Config.Docker.MacAddress},
+	}
+
+	if e.networkMode.IsUserDefined() {
+		nc.EndpointsConfig[nm].Aliases = aliases
+	}
+
+	return &nc
+}
+
+// Setting a container's mac-address changed in API version 1.44. This is the original/legacy/pre-1.44 way to set
+// mac-address.
+func (e *executor) networkConfigLegacy(aliases []string) *network.NetworkingConfig {
 	if e.networkMode.UserDefined() == "" {
 		return &network.NetworkingConfig{}
 	}
@@ -551,7 +620,6 @@ func (e *executor) isInPrivilegedImageList(imageDefinition common.Image) bool {
 	return isInAllowedPrivilegedImages(imageDefinition.Name, e.Config.Docker.AllowedPrivilegedImages)
 }
 
-//nolint:funlen
 func (e *executor) createContainer(
 	containerType string,
 	imageDefinition common.Image,
@@ -586,7 +654,10 @@ func (e *executor) createContainer(
 	// A container of the same type is created _once_ per execution and re-used.
 	containerName := e.getProjectUniqRandomizedName() + "-" + containerType
 
-	config := e.createContainerConfig(containerType, imageDefinition, image.ID, hostname, cmd)
+	config, err := e.createContainerConfig(containerType, imageDefinition, image.ID, hostname, cmd)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create container configuration: %w", err)
+	}
 
 	hostConfig, err := e.createHostConfig()
 	if err != nil {
@@ -602,8 +673,9 @@ func (e *executor) createContainer(
 	networkConfig := e.networkConfig(aliases)
 
 	var platform *v1.Platform
-	if imageDefinition.ExecutorOptions.Docker.Platform != "" {
-		platform = platformForImage(*image)
+	// predefined/helper container always uses native platform
+	if containerType == buildContainerType {
+		platform = platformForImage(image, imageDefinition.ExecutorOptions)
 	}
 
 	// this will fail potentially some builds if there's name collision
@@ -631,7 +703,7 @@ func (e *executor) createContainerConfig(
 	imageID string,
 	hostname string,
 	cmd []string,
-) *container.Config {
+) (*container.Config, error) {
 	labels := e.prepareContainerLabels(map[string]string{"type": containerType})
 	config := &container.Config{
 		Image:        imageID,
@@ -649,17 +721,37 @@ func (e *executor) createContainerConfig(
 
 	// user config should only be set in build containers
 	if containerType == buildContainerType {
-		config.User = e.Config.Docker.User
-		// Takes precedence over Global Docker User
-		if imageDefinition.ExecutorOptions.Docker.User != "" {
-			config.User = imageDefinition.ExecutorOptions.Docker.User
+		if user, err := e.getBuildContainerUser(imageDefinition); err != nil {
+			return nil, err
+		} else {
+			config.User = user
 		}
 	}
 
 	config.Entrypoint = e.overwriteEntrypoint(&imageDefinition)
-	config.MacAddress = e.Config.Docker.MacAddress
 
-	return config
+	// setting a container's mac-address changed in API version 1.44
+	if e.serverAPIVersion.LessThan(version1_44) {
+		//nolint:staticcheck
+		config.MacAddress = e.Config.Docker.MacAddress
+	}
+
+	return config, nil
+}
+
+func (e *executor) getBuildContainerUser(imageDefinition common.Image) (string, error) {
+	// runner config takes precedence
+	user := e.Config.Docker.User
+	if user == "" {
+		user = imageDefinition.ExecutorOptions.Docker.User
+	}
+
+	if !e.Config.Docker.IsUserAllowed(user) {
+		return "", fmt.Errorf("user %q is not an allowed user: %v",
+			user, e.Config.Docker.AllowedUsers)
+	}
+
+	return user, nil
 }
 
 func (e *executor) createHostConfig() (*container.HostConfig, error) {
@@ -684,7 +776,9 @@ func (e *executor) createHostConfig() (*container.HostConfig, error) {
 			Memory:            e.Config.Docker.GetMemory(),
 			MemorySwap:        e.Config.Docker.GetMemorySwap(),
 			MemoryReservation: e.Config.Docker.GetMemoryReservation(),
+			CgroupParent:      e.Config.Docker.CgroupParent,
 			CpusetCpus:        e.Config.Docker.CPUSetCPUs,
+			CpusetMems:        e.Config.Docker.CPUSetMems,
 			CPUShares:         e.Config.Docker.CPUShares,
 			NanoCPUs:          nanoCPUs,
 			Devices:           e.devices,
@@ -724,12 +818,16 @@ func (e *executor) createHostConfig() (*container.HostConfig, error) {
 func (e *executor) startAndWatchContainer(ctx context.Context, id string, input io.Reader) error {
 	dockerExec := exec.NewDocker(e.Context, e.client, e.waiter, e.Build.Log())
 
-	logger := e.BuildLogger.StreamID(buildlogger.StreamWorkLevel)
+	stdout := e.BuildLogger.Stream(buildlogger.StreamWorkLevel, buildlogger.Stdout)
+	defer stdout.Close()
+
+	stderr := e.BuildLogger.Stream(buildlogger.StreamWorkLevel, buildlogger.Stderr)
+	defer stderr.Close()
 
 	streams := exec.IOStreams{
 		Stdin:  input,
-		Stderr: logger.Stderr(),
-		Stdout: logger.Stdout(),
+		Stdout: stdout,
+		Stderr: stderr,
 	}
 
 	var gracefulExitFunc wait.GracefulExitFunc
@@ -737,7 +835,18 @@ func (e *executor) startAndWatchContainer(ctx context.Context, id string, input 
 		// send SIGTERM to all processes in the build container.
 		gracefulExitFunc = e.sendSIGTERMToContainerProcs
 	}
-	return dockerExec.Exec(ctx, id, streams, gracefulExitFunc)
+
+	err := dockerExec.Exec(ctx, id, streams, gracefulExitFunc)
+
+	// if the context is canceled we attempt to remove the container,
+	// as Exec making calls such as ContainerAttach that are canceled
+	// can leave the container in a state that cannot easily be recovered
+	// from.
+	if ctx.Err() != nil {
+		_ = e.removeContainer(e.Context, id)
+	}
+
+	return err
 }
 
 func (e *executor) removeContainer(ctx context.Context, id string) error {
@@ -745,7 +854,7 @@ func (e *executor) removeContainer(ctx context.Context, id string) error {
 
 	e.disconnectNetwork(ctx, id)
 
-	options := types.ContainerRemoveOptions{
+	options := container.RemoveOptions{
 		RemoveVolumes: true,
 		Force:         true,
 	}
@@ -837,7 +946,7 @@ func (e *executor) overwriteEntrypoint(image *common.Image) []string {
 	return nil
 }
 
-//nolint:funlen,nestif
+//nolint:nestif
 func (e *executor) connectDocker(options common.ExecutorPrepareOptions) error {
 	var opts []client.Opt
 
@@ -889,10 +998,21 @@ func (e *executor) connectDocker(options common.ExecutorPrepareOptions) error {
 		return err
 	}
 
+	serverVersion, err := e.client.ServerVersion(e.Context)
+	if err != nil {
+		return fmt.Errorf("getting server version info: %w", err)
+	}
+
+	e.serverAPIVersion, err = version.NewVersion(serverVersion.APIVersion)
+	if err != nil {
+		return fmt.Errorf("parsing server API version %q: %w", serverVersion.APIVersion, err)
+	}
+
 	e.BuildLogger.Debugln(fmt.Sprintf(
-		"Connected to docker daemon (api version: %s, server version: %s, kernel: %s, os: %s/%s)",
+		"Connected to docker daemon (client version: %s, server version: %s, api version: %s, kernel: %s, os: %s/%s)",
 		e.client.ClientVersion(),
 		e.info.ServerVersion,
+		serverVersion.APIVersion,
 		e.info.KernelVersion,
 		e.info.OSType,
 		e.info.Architecture,
@@ -956,7 +1076,7 @@ func (e *executor) environmentDialContext(
 // info response.
 func (e *executor) validateOSType() error {
 	switch e.info.OSType {
-	case osTypeLinux, osTypeWindows:
+	case osTypeLinux, osTypeWindows, osTypeFreeBSD:
 		return nil
 	}
 
@@ -1142,7 +1262,7 @@ func (e *executor) setupDefaultExecutorOptions(os string) {
 }
 
 func (e *executor) prepareHelperImage() (helperimage.Info, error) {
-	return helperimage.Get(common.REVISION, helperimage.Config{
+	return helperimage.Get(common.VERSION, helperimage.Config{
 		OSType:        e.info.OSType,
 		Architecture:  e.info.Architecture,
 		KernelVersion: e.info.KernelVersion,
@@ -1173,7 +1293,6 @@ func (e *executor) prepareBuildsDir(options common.ExecutorPrepareOptions) error
 	return nil
 }
 
-//nolint:funlen
 func (e *executor) Cleanup() {
 	if e.Config.Docker == nil {
 		// if there's no Docker config, we got here because Prepare() failed
@@ -1247,6 +1366,23 @@ func (e *executor) sendSIGTERMToContainerProcs(ctx context.Context, containerID 
 	return e.execScriptOnContainer(ctx, containerID, shells.ContainerSigTermScriptForLinux)
 }
 
+// Because docker error types are in fact interfaces with a unique identifying method, it's not possible to use
+// errors.Is or errors.As on them. And because we wrap those errors as they are returned up the chain, we can't use
+// errdefs directly. Do this instead.
+func shouldIgnoreDockerError(err error, isFuncs ...func(error) bool) bool {
+	if err == nil {
+		return true
+	}
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		for _, is := range isFuncs {
+			if is(e) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (e *executor) execScriptOnContainer(ctx context.Context, containerID string, script ...string) (err error) {
 	action := ""
 	execConfig := types.ExecConfig{
@@ -1257,9 +1393,8 @@ func (e *executor) execScriptOnContainer(ctx context.Context, containerID string
 	}
 
 	defer func() {
-		if err != nil && !errdefs.IsConflict(err) && !docker.IsErrNotFound(err) {
-			l := e.Config.Log().WithFields(logrus.Fields{"error": err})
-			l.Warningln(action, err)
+		if !shouldIgnoreDockerError(err, errdefs.IsConflict, errdefs.IsNotFound) {
+			e.Config.Log().WithFields(logrus.Fields{"error": err}).Warningln(action, err)
 		}
 	}()
 
@@ -1403,7 +1538,7 @@ func (e *executor) getContainerExposedPorts(container *types.Container) ([]int, 
 func (e *executor) readContainerLogs(containerID string) string {
 	var buf bytes.Buffer
 
-	options := types.ContainerLogsOptions{
+	options := container.LogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
 		Timestamps: true,

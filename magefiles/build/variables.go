@@ -21,7 +21,7 @@ func Version() string {
 }
 
 func RefTag() string {
-	return mageutils.EnvFallbackOrDefault("CI_COMMIT_TAG", "CI_COMMIT_REF_SLUG", "bleeding")
+	return mageutils.EnvOrDefault("CI_COMMIT_TAG", "bleeding")
 }
 
 var latestStableTagOnce mageutils.Once[string]
@@ -69,4 +69,9 @@ func Revision() string {
 
 func ReleaseArtifactsPath(f string) string {
 	return fmt.Sprintf("out/release_artifacts/%s.json", f)
+}
+
+func IsMainBranch() bool {
+	return mageutils.Env("CI_COMMIT_BRANCH") == mageutils.Env("CI_DEFAULT_BRANCH") &&
+		mageutils.Env("CI_COMMIT_BRANCH") != ""
 }

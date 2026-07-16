@@ -2,12 +2,23 @@ package network
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
+	"gitlab.com/gitlab-org/gitlab-runner/helpers/retry"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/trace"
+)
+
+const (
+	defaultFinalUpdateTriesCount = 10
+)
+
+var (
+	ErrInvalidPatchTraceResponse = errors.New("received invalid patch trace response")
+	ErrInvalidUpdateJobResponse  = errors.New("received invalid job update response")
 )
 
 type clientJobTrace struct {
@@ -38,18 +49,20 @@ type clientJobTrace struct {
 
 	failuresCollector common.FailuresCollector
 	exitCode          int
+
+	finalUpdateTriesCount int
 }
 
-func (c *clientJobTrace) Success() {
-	c.complete(nil, common.JobFailureData{})
+func (c *clientJobTrace) Success() error {
+	return c.complete(nil, common.JobFailureData{})
 }
 
-func (c *clientJobTrace) complete(err error, failureData common.JobFailureData) {
+func (c *clientJobTrace) complete(err error, failureData common.JobFailureData) error {
 	c.lock.Lock()
 
 	if c.state != common.Running {
 		c.lock.Unlock()
-		return
+		return nil
 	}
 
 	if err == nil {
@@ -59,19 +72,15 @@ func (c *clientJobTrace) complete(err error, failureData common.JobFailureData) 
 	}
 
 	c.lock.Unlock()
-	c.finish()
+	return c.finish()
 }
 
-func (c *clientJobTrace) Fail(err error, failureData common.JobFailureData) {
-	c.complete(err, failureData)
+func (c *clientJobTrace) Fail(err error, failureData common.JobFailureData) error {
+	return c.complete(err, failureData)
 }
 
 func (c *clientJobTrace) Write(data []byte) (n int, err error) {
 	return c.buffer.Write(data)
-}
-
-func (c *clientJobTrace) SetMasked(opts common.MaskOptions) {
-	c.buffer.SetMasked(opts)
 }
 
 func (c *clientJobTrace) checksum() string {
@@ -184,25 +193,28 @@ func (c *clientJobTrace) start() {
 	go c.watch()
 }
 
-func (c *clientJobTrace) ensureAllTraceSent() {
+func (c *clientJobTrace) ensureAllTraceSent() error {
 	for c.anyTraceToSend() {
 		switch c.sendPatch().State {
 		case common.PatchSucceeded:
 			// we continue sending till we succeed
 			continue
 		case common.PatchAbort:
-			return
+			return nil
 		case common.PatchNotFound:
-			return
+			return nil
 		case common.PatchRangeMismatch:
 			time.Sleep(c.getUpdateInterval())
 		case common.PatchFailed:
 			time.Sleep(c.getUpdateInterval())
+			return ErrInvalidPatchTraceResponse
 		}
 	}
+
+	return nil
 }
 
-func (c *clientJobTrace) finalUpdate() {
+func (c *clientJobTrace) finalUpdate() error {
 	// On final-update we want the Runner to fallback
 	// to default interval and make Rails to override it
 	c.setUpdateInterval(common.DefaultUpdateInterval)
@@ -210,30 +222,38 @@ func (c *clientJobTrace) finalUpdate() {
 	for {
 		// Before sending update to ensure that trace is sent
 		// as `sendUpdate()` can force Runner to rewind trace
-		c.ensureAllTraceSent()
+		err := c.ensureAllTraceSent()
+		if err != nil {
+			return err
+		}
 
 		switch c.sendUpdate() {
 		case common.UpdateSucceeded:
-			return
+			return nil
 		case common.UpdateAbort:
-			return
+			return nil
 		case common.UpdateNotFound:
-			return
+			return nil
 		case common.UpdateAcceptedButNotCompleted:
 			time.Sleep(c.getUpdateInterval())
 		case common.UpdateTraceValidationFailed:
 			time.Sleep(c.getUpdateInterval())
 		case common.UpdateFailed:
 			time.Sleep(c.getUpdateInterval())
+			return ErrInvalidUpdateJobResponse
 		}
 	}
 }
 
-func (c *clientJobTrace) finish() {
+func (c *clientJobTrace) finish() error {
 	c.buffer.Finish()
 	c.finished <- true
-	c.finalUpdate()
+	err := retry.NewNoValue(retry.New().WithMaxTries(c.finalUpdateTriesCount), func() error {
+		return c.finalUpdate()
+	}).Run()
 	c.buffer.Close()
+
+	return err
 }
 
 // incrementalUpdate returns a flag if jobs is supposed
@@ -428,10 +448,6 @@ func (c *clientJobTrace) setupLogLimit() {
 	c.buffer.SetLimit(bytesLimit)
 }
 
-func (c *clientJobTrace) IsMaskingURLParams() bool {
-	return c.config.IsFeatureFlagOn(featureflags.UseImprovedURLMasking)
-}
-
 func (c *clientJobTrace) SetDebugModeEnabled(isEnabled bool) {
 	c.debugModeEnabled = isEnabled
 }
@@ -441,19 +457,20 @@ func newJobTrace(
 	config common.RunnerConfig,
 	jobCredentials *common.JobCredentials,
 ) (*clientJobTrace, error) {
-	buffer, err := trace.New(trace.WithURLParamMasking(config.IsFeatureFlagOn(featureflags.UseImprovedURLMasking)))
+	buffer, err := trace.New()
 	if err != nil {
 		return nil, err
 	}
 
 	return &clientJobTrace{
-		client:            client,
-		config:            config,
-		buffer:            buffer,
-		jobCredentials:    jobCredentials,
-		id:                jobCredentials.ID,
-		maxTracePatchSize: common.DefaultTracePatchLimit,
-		updateInterval:    common.DefaultUpdateInterval,
-		forceSendInterval: common.MinTraceForceSendInterval,
+		client:                client,
+		config:                config,
+		buffer:                buffer,
+		jobCredentials:        jobCredentials,
+		id:                    jobCredentials.ID,
+		maxTracePatchSize:     common.DefaultTracePatchLimit,
+		updateInterval:        common.DefaultUpdateInterval,
+		forceSendInterval:     common.MinTraceForceSendInterval,
+		finalUpdateTriesCount: defaultFinalUpdateTriesCount,
 	}, nil
 }

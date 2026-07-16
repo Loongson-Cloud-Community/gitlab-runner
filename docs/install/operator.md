@@ -6,10 +6,11 @@ info: To determine the technical writer assigned to the Stage/Group associated w
 
 # Install GitLab Runner Operator
 
-## Install on Red Hat OpenShift **(FREE ALL)**
+## Install on Red Hat OpenShift
 
-> - [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/26640) in GitLab 13.3.
-> - [Updated](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/27126) in GitLab 13.7.
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** GitLab.com, Self-managed
 
 You can install the GitLab Runner on Red Hat OpenShift v4 and later using the [GitLab Runner Operator](https://gitlab.com/gitlab-org/gl-openshift/gitlab-runner-operator) available from the stable channel of OperatorHub embedded in OpenShift's web console. Once installed, you can run your GitLab CI/CD jobs using the newly deployed GitLab Runner instance. Each CI/CD job will run in a separate pod.
 
@@ -31,8 +32,8 @@ First you must install the OpenShift Operator.
 1. To install, click the GitLab Runner Operator.
 1. On the GitLab Runner Operator summary page, click **Install**.
 1. On the Install Operator page:
-    1. Under **Update Channel**, select **stable**.
-    1. Under **Installed Namespace**, select the desired namespace and click **Install**.
+   1. Under **Update Channel**, select **stable**.
+   1. Under **Installed Namespace**, select the desired namespace and click **Install**.
 
    ![GitLab Operator Install Page](img/openshift_installoperator_v13_3.png)
 
@@ -40,9 +41,11 @@ On the Installed Operators page, when the GitLab Operator is ready, the status c
 
 ![GitLab Operator Install Status](img/openshift_success_v13_3.png)
 
-## Install on Kubernetes **(FREE ALL)**
+## Install on Kubernetes
 
-> [Introduced](https://gitlab.com/gitlab-org/gl-openshift/gitlab-runner-operator/-/issues/57) in GitLab 14.10.
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** GitLab.com, Self-managed
 
 You can install the GitLab Runner on Kubernetes v1.21 and later using the [GitLab Runner Operator](https://gitlab.com/gitlab-org/gl-openshift/gitlab-runner-operator) available from the stable channel of [OperatorHub.io](https://operatorhub.io/operator/gitlab-runner-operator). Once installed, you can run your GitLab CI/CD jobs using the newly deployed GitLab Runner instance. Each CI/CD job will run in a separate pod.
 
@@ -61,11 +64,10 @@ Follow the instructions at [OperatorHub.io](https://operatorhub.io/operator/gitl
 #### Install GitLab Runner
 
 1. Obtain a runner authentication token. You can either:
-    - Create a [shared](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-shared-runner-with-a-runner-authentication-token),
-      [group](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-group-runner-with-a-runner-authentication-token), or
-      [project](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-project-runner-with-a-runner-authentication-token) runner.
-    - Locate the runner authentication token in the `config.toml` file.
-      Runner authentication tokens have the prefix, `glrt-`.
+   - Create a [shared](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-shared-runner-with-a-runner-authentication-token),
+     [group](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-group-runner-with-a-runner-authentication-token), or
+     [project](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-project-runner-with-a-runner-authentication-token) runner.
+   - Locate the runner authentication token in the `config.toml` file. Runner authentication tokens have the prefix, `glrt-`.
 1. Create the secret file with your GitLab Runner token:
 
    ```shell
@@ -160,6 +162,51 @@ oc apply -f catalogsource.yaml
 ```
 
 In a minute the new Runner should show up in the OpenShift cluster's OperatorHub section.
+
+## Install GitLab Runner Operator on Kubernetes clusters in offline environments
+
+Prerequisites:
+
+- Images required by the installation process are accessible.
+
+To pull container images during installation,
+the GitLab Runner Operator requires a connection to the public internet on an external
+network. If you have Kubernetes clusters installed
+in an offline environment, you can use local a image registry or a local package repository
+to pull images or packages during installation.
+
+The local repository must provide the following images:
+
+| Image                                                 | Default value                                                                                                               |
+|-------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------|
+| **GitLab Runner Operator** image                      | `registry.gitlab.com/gitlab-org/gl-openshift/gitlab-runner-operator/gitlab-runner-operator:vGITLAB_RUNNER_OPERATOR_VERSION` |
+| **GitLab Runner** and **GitLab Runner Helper** images | These images are downloaded from the GitLab Runner UBI Images registry and are used when installing the Runner Custom Resources. The version used depends on your requirements. |
+| **RBAC Proxy** image                                  |`registry.gitlab.com/gitlab-org/gl-openshift/gitlab-runner-operator/openshift4/ose-kube-rbac-proxy:v4.13.0`|
+
+1. Set up local repositories or registries in the disconnected network environment
+   to host the downloaded software packages and container images. You can use:
+
+   - A Docker registry for container images.
+   - A local package registry for Kubernetes binaries and dependencies.
+
+1. For GitLab Runner Operator v1.23.2 and later, download the latest version of `operator.k8s.yaml` file:
+
+   ```shell
+   curl -O "https://gitlab.com/gitlab-org/gl-openshift/gitlab-runner- 
+   operator/-/releases/vGITLAB_RUNNER_OPERATOR_VERSION/downloads/operator.k8s.yaml"
+   ```
+
+1. In the `operator.k8s.yaml` file, update the following URLS:
+
+   - `GitLab Runner Operator image`
+   - `RBAC Proxy image`
+
+1. Install the updated version of the `operator.k8s.yaml` file:
+
+   ```shell
+   kubectl apply -f PATH_TO_UPDATED_OPERATOR_K8S_YAML
+   GITLAB_RUNNER_OPERATOR_VERSION = 1.23.2+
+   ```
 
 ## Uninstall Operator
 

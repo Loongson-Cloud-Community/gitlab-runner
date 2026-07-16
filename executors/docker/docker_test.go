@@ -17,8 +17,11 @@ import (
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/api/types/system"
 	"github.com/docker/go-units"
+	"github.com/hashicorp/go-version"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/sirupsen/logrus"
 	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -180,6 +183,7 @@ var testAllowedImages = []testAllowedImageDescription{
 
 func TestVerifyAllowedImage(t *testing.T) {
 	e := new(executor)
+	e.BuildLogger = buildlogger.New(nil, logrus.WithFields(logrus.Fields{}), buildlogger.Options{})
 
 	for _, test := range testAllowedImages {
 		err := e.verifyAllowedImage(test.image, "", test.allowedImages, []string{})
@@ -344,6 +348,7 @@ var (
 
 func getExecutorForVolumesTests(t *testing.T, test volumesTestCase) (*executor, func()) {
 	e := &executor{}
+	e.serverAPIVersion = version.Must(version.NewVersion("1.43"))
 
 	clientMock := new(docker.MockClient)
 	clientMock.On("Close").Return(nil).Once()
@@ -389,7 +394,7 @@ func getExecutorForVolumesTests(t *testing.T, test volumesTestCase) (*executor, 
 
 	logger, _ := logrustest.NewNullLogger()
 	e.AbstractExecutor = executors.AbstractExecutor{
-		BuildLogger: buildlogger.New(&common.Trace{Writer: io.Discard}, logger.WithField("test", t.Name())),
+		BuildLogger: buildlogger.New(&common.Trace{Writer: io.Discard}, logger.WithField("test", t.Name()), buildlogger.Options{}),
 		Build: &common.Build{
 			ProjectRunnerID: 0,
 			Runner:          &c,
@@ -409,7 +414,7 @@ func getExecutorForVolumesTests(t *testing.T, test volumesTestCase) (*executor, 
 		},
 	}
 	e.client = clientMock
-	e.info = types.Info{
+	e.info = system.Info{
 		OSType: helperimage.OSTypeLinux,
 	}
 
@@ -788,7 +793,7 @@ func TestCreateDependencies(t *testing.T) {
 	assert.Equal(t, testError, err)
 }
 
-type containerConfigExpectations func(*testing.T, *container.Config, *container.HostConfig)
+type containerConfigExpectations func(*testing.T, *container.Config, *container.HostConfig, *network.NetworkingConfig)
 
 type dockerConfigurationTestFakeDockerClient struct {
 	docker.MockClient
@@ -805,7 +810,7 @@ func (c *dockerConfigurationTestFakeDockerClient) ContainerCreate(
 	platform *v1.Platform,
 	containerName string,
 ) (container.CreateResponse, error) {
-	c.cce(c.t, config, hostConfig)
+	c.cce(c.t, config, hostConfig, networkingConfig)
 	return container.CreateResponse{ID: "abc"}, nil
 }
 
@@ -821,10 +826,11 @@ func createExecutorForTestDockerConfiguration(
 
 	e := new(executor)
 	e.client = c
-	e.info = types.Info{
+	e.info = system.Info{
 		OSType:       helperimage.OSTypeLinux,
 		Architecture: "amd64",
 	}
+	e.BuildLogger = buildlogger.New(nil, logrus.WithFields(logrus.Fields{}), buildlogger.Options{})
 	e.Config.Docker = dockerConfig
 	e.Build = &common.Build{
 		Runner: &common.RunnerConfig{},
@@ -832,7 +838,7 @@ func createExecutorForTestDockerConfiguration(
 	e.Build.Token = "abcd123456"
 	e.BuildShell = &common.ShellConfiguration{}
 	var err error
-	e.helperImageInfo, err = helperimage.Get(common.REVISION, helperimage.Config{
+	e.helperImageInfo, err = helperimage.Get(common.VERSION, helperimage.Config{
 		OSType:        e.info.OSType,
 		Architecture:  e.info.Architecture,
 		KernelVersion: e.info.KernelVersion,
@@ -841,6 +847,8 @@ func createExecutorForTestDockerConfiguration(
 
 	err = e.createLabeler()
 	require.NoError(t, err)
+
+	e.serverAPIVersion = version.Must(version.NewVersion("1.43"))
 
 	return c, e
 }
@@ -911,7 +919,7 @@ func TestDockerMemorySetting(t *testing.T) {
 		Memory: "42m",
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 		assert.Equal(t, int64(44040192), hostConfig.Memory)
 	}
 
@@ -923,7 +931,7 @@ func TestDockerMemorySwapSetting(t *testing.T) {
 		MemorySwap: "2g",
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 		assert.Equal(t, int64(2147483648), hostConfig.MemorySwap)
 	}
 
@@ -935,7 +943,7 @@ func TestDockerMemoryReservationSetting(t *testing.T) {
 		MemoryReservation: "64m",
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 		assert.Equal(t, int64(67108864), hostConfig.MemoryReservation)
 	}
 
@@ -960,7 +968,7 @@ func TestDockerCPUSSetting(t *testing.T) {
 				CPUS: example.cpus,
 			}
 
-			cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+			cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 				assert.Equal(t, example.nanocpus, hostConfig.NanoCPUs)
 			}
 
@@ -981,7 +989,7 @@ func TestDockerIsolationWithCorrectValues(t *testing.T) {
 				Isolation: isolation,
 			}
 
-			cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+			cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 				assert.Equal(t, container.Isolation(isolation), hostConfig.Isolation)
 			}
 
@@ -994,7 +1002,8 @@ func TestDockerIsolationWithIncorrectValue(t *testing.T) {
 	dockerConfig := &common.DockerConfig{
 		Isolation: "someIncorrectValue",
 	}
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {}
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
+	}
 	_, executor := createExecutorForTestDockerConfiguration(t, dockerConfig, cce)
 
 	_, err := executor.createHostConfig()
@@ -1007,8 +1016,22 @@ func TestDockerMacAddress(t *testing.T) {
 		MacAddress: "92:d0:c6:0a:29:33",
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
-		assert.Equal(t, "92:d0:c6:0a:29:33", config.MacAddress)
+	cce := func(t *testing.T, _ *container.Config, _ *container.HostConfig, netConfig *network.NetworkingConfig) {
+		for _, ec := range netConfig.EndpointsConfig {
+			assert.Equal(t, "92:d0:c6:0a:29:33", ec.MacAddress)
+		}
+	}
+
+	testDockerConfigurationWithJobContainer(t, dockerConfig, cce)
+}
+
+func TestDockerCgroupParentSetting(t *testing.T) {
+	dockerConfig := &common.DockerConfig{
+		CgroupParent: "test-docker-cgroup",
+	}
+
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
+		assert.Equal(t, "test-docker-cgroup", hostConfig.CgroupParent)
 	}
 
 	testDockerConfigurationWithJobContainer(t, dockerConfig, cce)
@@ -1019,11 +1042,123 @@ func TestDockerCPUSetCPUsSetting(t *testing.T) {
 		CPUSetCPUs: "1-3,5",
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 		assert.Equal(t, "1-3,5", hostConfig.CpusetCpus)
 	}
 
 	testDockerConfigurationWithJobContainer(t, dockerConfig, cce)
+}
+
+func TestDockerCPUSetMemsSetting(t *testing.T) {
+	dockerConfig := &common.DockerConfig{
+		CPUSetMems: "1-3,5",
+	}
+
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
+		assert.Equal(t, "1-3,5", hostConfig.CpusetMems)
+	}
+
+	testDockerConfigurationWithJobContainer(t, dockerConfig, cce)
+}
+
+func TestDockerServiceSettings(t *testing.T) {
+	tests := map[string]struct {
+		dockerConfig common.DockerConfig
+		verifyFn     func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig)
+	}{
+		"memory": {
+			dockerConfig: common.DockerConfig{
+				ServiceMemory: "42m",
+			},
+			verifyFn: func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
+				value, err := units.RAMInBytes("42m")
+				require.NoError(t, err)
+				assert.Equal(t, value, hostConfig.Memory)
+			},
+		},
+		"memory reservation": {
+			dockerConfig: common.DockerConfig{
+				ServiceMemoryReservation: "64m",
+			},
+			verifyFn: func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
+				value, err := units.RAMInBytes("64m")
+				require.NoError(t, err)
+				assert.Equal(t, value, hostConfig.MemoryReservation)
+			},
+		},
+		"swap": {
+			dockerConfig: common.DockerConfig{
+				ServiceMemorySwap: "2g",
+			},
+			verifyFn: func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
+				value, err := units.RAMInBytes("2g")
+				require.NoError(t, err)
+				assert.Equal(t, value, hostConfig.MemorySwap)
+			},
+		},
+		"CgroupParent": {
+			dockerConfig: common.DockerConfig{
+				ServiceCgroupParent: "test-docker-cgroup",
+			},
+			verifyFn: func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
+				assert.Equal(t, "test-docker-cgroup", hostConfig.CgroupParent)
+			},
+		},
+		"CPUSetCPUs": {
+			dockerConfig: common.DockerConfig{
+				ServiceCPUSetCPUs: "1-3,5",
+			},
+			verifyFn: func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
+				assert.Equal(t, "1-3,5", hostConfig.CpusetCpus)
+			},
+		},
+		"cpus_0.5": {
+			dockerConfig: common.DockerConfig{
+				ServiceCPUS: "0.5",
+			},
+			verifyFn: func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
+				assert.Equal(t, int64(500000000), hostConfig.NanoCPUs)
+			},
+		},
+		"cpus_0.25": {
+			dockerConfig: common.DockerConfig{
+				ServiceCPUS: "0.25",
+			},
+			verifyFn: func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
+				assert.Equal(t, int64(250000000), hostConfig.NanoCPUs)
+			},
+		},
+		"cpus_1/3": {
+			dockerConfig: common.DockerConfig{
+				ServiceCPUS: "1/3",
+			},
+			verifyFn: func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
+				assert.Equal(t, int64(333333333), hostConfig.NanoCPUs)
+			},
+		},
+		"cpus_1/8": {
+			dockerConfig: common.DockerConfig{
+				ServiceCPUS: "1/8",
+			},
+			verifyFn: func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
+				assert.Equal(t, int64(125000000), hostConfig.NanoCPUs)
+			},
+		},
+		"cpus_0.0001": {
+			dockerConfig: common.DockerConfig{
+				ServiceCPUS: "0.0001",
+			},
+			verifyFn: func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
+				assert.Equal(t, int64(100000), hostConfig.NanoCPUs)
+			},
+		},
+	}
+
+	for tn, tt := range tests {
+		t.Run(tn, func(t *testing.T) {
+			testDockerConfigurationWithServiceContainer(t, &tt.dockerConfig, tt.verifyFn)
+		})
+	}
 }
 
 func TestDockerContainerLabelsSetting(t *testing.T) {
@@ -1031,7 +1166,7 @@ func TestDockerContainerLabelsSetting(t *testing.T) {
 		ContainerLabels: map[string]string{"my.custom.label": "my.custom.value"},
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 		expected := map[string]string{
 			"com.gitlab.gitlab-runner.job.before_sha":  "",
 			"com.gitlab.gitlab-runner.job.id":          "0",
@@ -1060,7 +1195,7 @@ func TestDockerTmpfsSetting(t *testing.T) {
 		},
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 		require.NotEmpty(t, hostConfig.Tmpfs)
 	}
 
@@ -1072,10 +1207,10 @@ func TestDockerUserSetting(t *testing.T) {
 		User: "www",
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 		assert.Equal(t, "www", config.User)
 	}
-	ccePredefined := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+	ccePredefined := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 		assert.Equal(t, "", config.User)
 	}
 
@@ -1089,10 +1224,10 @@ func TestDockerUserNSSetting(t *testing.T) {
 		UsernsMode: "host",
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 		assert.Equal(t, container.UsernsMode(""), hostConfig.UsernsMode)
 	}
-	cceWithHostUsernsMode := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+	cceWithHostUsernsMode := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 		assert.Equal(t, container.UsernsMode("host"), hostConfig.UsernsMode)
 	}
 
@@ -1105,7 +1240,7 @@ func TestDockerRuntimeSetting(t *testing.T) {
 		Runtime: "runc",
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 		assert.Equal(t, "runc", hostConfig.Runtime)
 	}
 
@@ -1119,7 +1254,7 @@ func TestDockerSysctlsSetting(t *testing.T) {
 		},
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 		assert.Equal(t, "1", hostConfig.Sysctls["net.ipv4.ip_forward"])
 	}
 
@@ -1227,7 +1362,7 @@ func TestDockerPrivilegedJobSetting(t *testing.T) {
 			AllowedPrivilegedImages: test.allowedImages,
 		}
 
-		cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+		cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 			var message string
 			if test.expectedPrivileged {
 				message = "%q must be allowed by %q"
@@ -1411,6 +1546,7 @@ func getExecutorForNetworksTests(t *testing.T, test networksTestCase) (*executor
 	}
 	e := &executor{
 		AbstractExecutor: executors.AbstractExecutor{
+			BuildLogger: buildlogger.New(nil, logrus.WithFields(logrus.Fields{}), buildlogger.Options{}),
 			Build: &common.Build{
 				ProjectRunnerID: 0,
 				Runner:          &c,
@@ -1430,7 +1566,7 @@ func getExecutorForNetworksTests(t *testing.T, test networksTestCase) (*executor
 			},
 		},
 		client: clientMock,
-		info: types.Info{
+		info: system.Info{
 			OSType: helperimage.OSTypeLinux,
 		},
 	}
@@ -1460,6 +1596,9 @@ func TestCheckOSType(t *testing.T) {
 		"windows type": {
 			dockerInfoOSType: osTypeWindows,
 		},
+		"freebsd type": {
+			dockerInfoOSType: osTypeFreeBSD,
+		},
 		"unknown": {
 			dockerInfoOSType: "foobar",
 			expectedErr:      "unsupported os type: foobar",
@@ -1469,7 +1608,7 @@ func TestCheckOSType(t *testing.T) {
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			e := executor{
-				info: types.Info{
+				info: system.Info{
 					OSType: c.dockerInfoOSType,
 				},
 				AbstractExecutor: executors.AbstractExecutor{},
@@ -1880,7 +2019,7 @@ func TestExpandingDockerImageWithImagePullPolicyAlways(t *testing.T) {
 		PullPolicies: []common.DockerPullPolicy{common.PullPolicyAlways},
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 		assert.Equal(t, int64(44040192), hostConfig.Memory)
 	}
 
@@ -1909,7 +2048,7 @@ func TestExpandingDockerImageWithImagePullPolicyNever(t *testing.T) {
 		PullPolicies: []common.DockerPullPolicy{common.PullPolicyNever},
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 		assert.Equal(t, int64(44040192), hostConfig.Memory)
 	}
 
@@ -1938,35 +2077,64 @@ func TestExpandingDockerImageWithImagePullPolicyNever(t *testing.T) {
 }
 
 func TestDockerImageWithUser(t *testing.T) {
-	dockerConfig := &common.DockerConfig{
-		User: "test",
+	tests := map[string]struct {
+		runnerUser, jobUser, want string
+		allowedUsers              []string
+		wantErr                   bool
+	}{
+		"no allowed users, neither specified":     {},
+		"no allowed users, runner user specified": {runnerUser: "baba", want: "baba"},
+		"no allowed users, job user specified":    {jobUser: "baba", want: "baba"},
+		"no allowed users, both specified":        {runnerUser: "baba", jobUser: "yaga", want: "baba"},
+
+		"ok allowed users, neither specified":     {allowedUsers: []string{"baba"}},
+		"ok allowed users, runner user specified": {allowedUsers: []string{"baba"}, runnerUser: "baba", want: "baba"},
+		"ok allowed users, job user specified":    {allowedUsers: []string{"baba"}, jobUser: "baba", want: "baba"},
+		"ok allowed users, both specified":        {allowedUsers: []string{"baba"}, runnerUser: "baba", jobUser: "yaga", want: "baba"},
+
+		"bad allowed users, runner user specified": {allowedUsers: []string{"yaga"}, runnerUser: "baba", want: "", wantErr: true},
+		"bad allowed users, job user specified":    {allowedUsers: []string{"yaga"}, jobUser: "baba", want: "", wantErr: true},
+		"bad allowed users, both specified":        {allowedUsers: []string{"blammo"}, runnerUser: "baba", jobUser: "yaga", want: "", wantErr: true},
 	}
-	imageConfig := common.Image{
-		Name: "alpine",
-		ExecutorOptions: common.ImageExecutorOptions{
-			Docker: common.ImageDockerOptions{
-				User: "test",
-			},
-		},
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			dockerConfig := &common.DockerConfig{
+				User:         tt.runnerUser,
+				AllowedUsers: tt.allowedUsers,
+			}
+			imageConfig := common.Image{
+				Name: "alpine",
+				ExecutorOptions: common.ImageExecutorOptions{
+					Docker: common.ImageDockerOptions{
+						User: tt.jobUser,
+					},
+				},
+			}
+
+			cce := func(t *testing.T, config *container.Config, _ *container.HostConfig, _ *network.NetworkingConfig) {
+				assert.Equal(t, tt.want, config.User)
+			}
+
+			c, e := prepareTestDockerConfiguration(t, dockerConfig, cce)
+
+			c.On("ContainerInspect", mock.Anything, "abc").
+				Return(types.ContainerJSON{}, nil).Once()
+
+			err := e.createVolumesManager()
+			require.NoError(t, err)
+
+			err = e.createPullManager()
+			require.NoError(t, err)
+
+			_, err = e.createContainer(buildContainerType, imageConfig, []string{"/bin/sh"}, []string{})
+			if !tt.wantErr {
+				require.NoError(t, err)
+			} else {
+				require.Contains(t, err.Error(), "is not an allowed user")
+			}
+		})
 	}
-
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
-		assert.Equal(t, "test", config.User)
-	}
-
-	c, e := prepareTestDockerConfiguration(t, dockerConfig, cce)
-
-	c.On("ContainerInspect", mock.Anything, "abc").
-		Return(types.ContainerJSON{}, nil).Once()
-
-	err := e.createVolumesManager()
-	require.NoError(t, err)
-
-	err = e.createPullManager()
-	require.NoError(t, err)
-
-	_, err = e.createContainer(buildContainerType, imageConfig, []string{"/bin/sh"}, []string{})
-	require.NoError(t, err)
 }
 
 func TestCreateHostConfigForServiceHealthCheck(t *testing.T) {
@@ -1988,6 +2156,8 @@ func TestCreateHostConfigForServiceHealthCheck(t *testing.T) {
 		})
 	}
 }
+
+var _ executors.Environment = (*env)(nil)
 
 type env struct {
 	client *envClient
@@ -2015,6 +2185,10 @@ func (c *envClient) DialRun(ctx context.Context, command string) (net.Conn, erro
 
 func (c *envClient) Close() error {
 	return nil
+}
+
+func (e *env) WithContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithCancel(ctx)
 }
 
 func (e *env) Prepare(
@@ -2067,6 +2241,40 @@ func TestConnectEnvironment(t *testing.T) {
 	require.ErrorIs(t, err, assert.AnError)
 	require.NotNil(t, env.client)
 	require.True(t, env.client.dialed)
+}
+
+func TestTooManyServicesRequestedError(t *testing.T) {
+	t.Parallel()
+	t.Run(".Is()", func(t *testing.T) {
+		tests := map[string]struct {
+			err1 tooManyServicesRequestedError
+			err2 tooManyServicesRequestedError
+			want bool
+		}{
+			"matching errors": {
+				err1: tooManyServicesRequestedError{allowed: 1, requested: 2},
+				err2: tooManyServicesRequestedError{allowed: 1, requested: 2},
+				want: true,
+			},
+			"mismatching allowed field": {
+				err1: tooManyServicesRequestedError{allowed: 1, requested: 2},
+				err2: tooManyServicesRequestedError{allowed: 10, requested: 2},
+				want: false,
+			},
+			"mismatching requested field": {
+				err1: tooManyServicesRequestedError{allowed: 1, requested: 2},
+				err2: tooManyServicesRequestedError{allowed: 1, requested: 20},
+				want: false,
+			},
+		}
+
+		for testName, test := range tests {
+			t.Run(testName, func(t *testing.T) {
+				have := test.err1.Is(&test.err2)
+				assert.Equal(t, test.want, have)
+			})
+		}
+	})
 }
 
 func init() {

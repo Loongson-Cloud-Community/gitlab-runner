@@ -15,23 +15,25 @@ runner-bin-fips:
 		   -o="out/binaries/$(NAME)-$(GOOS)-$(GOARCH)-fips" \
 		   $(PKG)
 
-go-fips-docker: export GO_VERSION ?= 1.20
-go-fips-docker: export UBI_VERSION ?= $(UBI_FIPS_VERSION)
-go-fips-docker: export BUILD_IMAGE ?= registry.gitlab.com/gitlab-org/gitlab-runner/go-fips:$(GO_VERSION)
-go-fips-docker: export GO_FIPS_BASE_IMAGE ?= $(UBI_FIPS_BASE_IMAGE):$(UBI_FIPS_VERSION)
+go-fips-docker: export GO_VERSION ?= 1.22
+# BUILD_IMAGE: GO_FIPS_IMAGE: $CI_REGISTRY_IMAGE/go-fips:$GO_FIPS_VERSION
+go-fips-docker: export BUILD_IMAGE ?= $(GO_FIPS_IMAGE)
+go-fips-docker: export GO_FIPS_UBI_VERSION ?= ubi8
+go-fips-docker: export GO_FIPS_BASE_IMAGE ?= redhat/$(GO_FIPS_UBI_VERSION)-minimal:latest
 go-fips-docker: export BUILD_DOCKERFILE ?= ./dockerfiles/ci/go.fips.Dockerfile
 go-fips-docker:
 	# Building Go FIPS Docker image
 	@./ci/build_go_fips_image
 
-ubi-fips-base-docker: export UBI_VERSION ?= $(UBI_FIPS_VERSION)
-ubi-fips-base-docker: export BUILD_IMAGE ?= registry.gitlab.com/gitlab-org/gitlab-runner/ubi-fips-base:$(UBI_FIPS_VERSION)
+ubi-fips-base-docker: export UBI_MICRO_IMAGE := $(UBI_MICRO_IMAGE):$(UBI_MICRO_VERSION)
+ubi-fips-base-docker: export UBI_MINIMAL_IMAGE := $(UBI_MINIMAL_IMAGE):$(UBI_MINIMAL_VERSION)
+ubi-fips-base-docker: export BUILD_IMAGE ?= $(UBI_FIPS_BASE_IMAGE):$(UBI_FIPS_VERSION)
 ubi-fips-base-docker: export BUILD_DOCKERFILE ?= ./dockerfiles/ci/ubi.fips.base.Dockerfile
 ubi-fips-base-docker:
 	# Building UBI FIPS base Docker image
 	@./ci/build_ubi_fips_base_image
 
-runner-bin-fips-docker: export GO_VERSION ?= 1.20
+runner-bin-fips-docker: export GO_VERSION ?= 1.22
 runner-bin-fips-docker: export GOOS ?= linux
 runner-bin-fips-docker: export GOARCH ?= amd64
 runner-bin-fips-docker: export BUILD_IMAGE ?= go-fips
@@ -42,8 +44,10 @@ runner-bin-fips-docker:
 	@docker cp gitlab-runner-fips:/gitlab-runner-linux-amd64-fips out/binaries/
 	@docker rm -f gitlab-runner-fips
 
+ARCH_REPLACE="s/aarch64/arm64/ ; s/armv7l/arm/ ; s/x86_64/amd64/ ; s/i386/386/"
+
 runner-bin-host: OS := $(shell uname -s | tr '[:upper:]' '[:lower:]')
-runner-bin-host: ARCH := $(shell uname -m | sed 's/aarch64/arm64/ ; s/x86_64/amd64/ ; s/i386/386/')
+runner-bin-host: ARCH := $(shell uname -m | sed $(ARCH_REPLACE))
 runner-bin-host:
 	# Building $(NAME) in version $(VERSION) for host platform
 	$(MAKE) runner-bin BUILD_PLATFORMS="-osarch=$(OS)/$(ARCH)"
@@ -64,16 +68,16 @@ runner-and-helper-docker-host: runner-and-helper-deb-host
 	$(MAKE) release_docker_images
 	$(MAKE) release_helper_docker_images
 
-runner-and-helper-deb-host: ARCH := $(shell uname -m | sed 's/aarch64/arm64/; s/x86_64/amd64/; s/i386/386/')
+runner-and-helper-deb-host: ARCH := $(shell uname -m | sed $(ARCH_REPLACE))
 runner-and-helper-deb-host: export BUILD_ARCHS := -arch '$(ARCH)'
-runner-and-helper-deb-host: PACKAGE_ARCH := $(shell uname -m | sed 's/aarch64/arm64/; s/x86_64/amd64/; s/i386/i686/')
+runner-and-helper-deb-host: PACKAGE_ARCH := $(shell uname -m | sed $(ARCH_REPLACE))
 runner-and-helper-deb-host: runner-and-helper-bin-host
 	$(MAGE) package:deps package:prepare
 	$(MAKE) package-deb-arch ARCH=$(ARCH) PACKAGE_ARCH=$(PACKAGE_ARCH)
 
-runner-and-helper-rpm-host: ARCH := $(shell uname -m | sed 's/aarch64/arm64/; s/x86_64/amd64/; s/i386/386/')
+runner-and-helper-rpm-host: ARCH := $(shell uname -m | sed $(ARCH_REPLACE))
 runner-and-helper-rpm-host: export BUILD_ARCHS := -arch '$(ARCH)'
-runner-and-helper-rpm-host: PACKAGE_ARCH := $(shell uname -m | sed 's/aarch64/arm64/; s/x86_64/amd64/; s/i386/i686/')
+runner-and-helper-rpm-host: PACKAGE_ARCH := $(shell uname -m | sed $(ARCH_REPLACE))
 runner-and-helper-rpm-host: runner-and-helper-bin-host
 	$(MAGE) package:deps package:prepare
 	$(MAKE) package-rpm-arch ARCH=$(ARCH) PACKAGE_ARCH=$(PACKAGE_ARCH)

@@ -1,6 +1,7 @@
 package kubernetes
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,7 +9,8 @@ import (
 	"math/rand"
 	"net/http"
 	"path"
-	"regexp"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,21 +19,19 @@ import (
 	"time"
 
 	"github.com/docker/cli/cli/config/types"
+	jsonpatch "github.com/evanphx/json-patch"
 	"github.com/jpillora/backoff"
-	"golang.org/x/net/context"
 	api "k8s.io/api/core/v1"
 	kubeerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	_ "k8s.io/client-go/plugin/pkg/client/auth" // Register all available authentication methods
 	restclient "k8s.io/client-go/rest"
 	"k8s.io/client-go/util/exec"
-
-	jsonpatch "github.com/evanphx/json-patch"
-	"k8s.io/apimachinery/pkg/util/strategicpatch"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/buildlogger"
@@ -41,6 +41,7 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/dns"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/docker/auth"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
+	os_helpers "gitlab.com/gitlab-org/gitlab-runner/helpers/os"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/retry"
 	service_helpers "gitlab.com/gitlab-org/gitlab-runner/helpers/service"
 	"gitlab.com/gitlab-org/gitlab-runner/session/proxy"
@@ -48,8 +49,9 @@ import (
 )
 
 const (
-	buildContainerName  = "build"
-	helperContainerName = "helper"
+	buildContainerName          = "build"
+	helperContainerName         = "helper"
+	initPermissionContainerName = "init-permissions"
 
 	detectShellScriptName         = "detect_shell_script"
 	pwshJSONTerminationScriptName = "terminate_with_json_script"
@@ -73,10 +75,6 @@ const (
 
 	k8sAnnotationPrefix = "runner.gitlab.com/"
 
-	defaultTries           = 5
-	defaultRetryMinBackoff = 500 * time.Millisecond
-	defaultRetryMaxBackoff = 2 * time.Second
-
 	// The suffix is built using alphanumeric character
 	// that means there is 34^8 possibilities for a resource name using the same pattern
 	// Considering that the k8s resources are deleted after they run,
@@ -84,17 +82,6 @@ const (
 	k8sResourcesNameMaxLength    = 63
 
 	k8sEventWarningType = "Warning"
-
-	// errorDialingBackendMessage is an error prefix that is encountered when
-	// connectivity to a Pod fails. This can happen for a number of reasons,
-	// such as the Pod or Node still being configured.
-	errorDialingBackendMessage            = "error dialing backend"
-	errorTLSHandshakeTimeoutMessage       = "TLS handshake timeout"
-	errorUnexpectedEOFMessage             = "unexpected EOF"
-	errorReadConnectionTimedOutMessage    = "read: connection timed out"
-	errorConnectConnectionTimedOutMessage = "connect: connection timed out"
-	errorTimeoutOccurredMessage           = "Timeout occurred"
-	errorHTTP2ConnectionLostMessage       = "http2: client connection lost"
 
 	// errorAlreadyExistsMessage is an error message that is encountered when
 	// we fail to create a resource because it already exists.
@@ -125,18 +112,29 @@ var (
 	resourceTypeServiceAccount = "ServiceAccount"
 	resourceTypePullSecret     = "ImagePullSecret"
 
+	defaultLogsBaseDir    = "/logs"
+	defaultScriptsBaseDir = "/scripts"
+
 	chars = []rune("abcdefghijklmnopqrstuvwxyz0123456789")
 
-	errorRegex = fmt.Sprintf(
-		"%s|%s|%s|%s|%s|%s|%s",
-		errorDialingBackendMessage,
-		errorTLSHandshakeTimeoutMessage,
-		errorUnexpectedEOFMessage,
-		errorReadConnectionTimedOutMessage,
-		errorConnectConnectionTimedOutMessage,
-		errorTimeoutOccurredMessage,
-		errorHTTP2ConnectionLostMessage,
-	)
+	// network errors to retry on
+	// make sure to update the documentation in kubernetes/index.md to keep it in sync
+	retryNetworkErrorsGroup = []string{
+		"error dialing backend",
+		"TLS handshake timeout",
+		"read: connection timed out",
+		"connect: connection timed out",
+		"Timeout occurred",
+		"http2: client connection lost",
+		"connection refused",
+		"tls: internal error",
+
+		io.ErrUnexpectedEOF.Error(),
+		syscall.ECONNRESET.Error(),
+		syscall.ECONNREFUSED.Error(),
+		syscall.ECONNABORTED.Error(),
+		syscall.EPIPE.Error(),
+	}
 )
 
 type commandTerminatedError struct {
@@ -152,38 +150,41 @@ func (c *commandTerminatedError) Is(err error) bool {
 	return ok
 }
 
-type retryableKubeAPICall[T any] struct {
-	*retry.Retry[T]
+func (s *executor) NewRetry() *retry.Retry {
+	retryLimits := s.Config.Kubernetes.RequestRetryLimits
+	retryBackoffConfig := s.getRetryBackoffConfig()
+
+	return retry.New().
+		WithCheck(func(_ int, err error) bool {
+			for key := range retryLimits {
+				if err != nil && strings.Contains(err.Error(), key) {
+					return true
+				}
+			}
+
+			return slices.ContainsFunc(retryNetworkErrorsGroup, func(v string) bool {
+				return err != nil && strings.Contains(err.Error(), v)
+			})
+		}).
+		WithMaxTriesFunc(func(err error) int {
+			for key, limit := range retryLimits {
+				if err != nil && strings.Contains(err.Error(), key) {
+					return limit
+				}
+			}
+
+			return s.Config.Kubernetes.RequestRetryLimit.Get()
+		}).
+		WithBackoff(retryBackoffConfig.min, retryBackoffConfig.max)
 }
 
-func newRetryableKubeAPICallWithValue[T any](fn retry.RunValueFunc[T]) *retryableKubeAPICall[T] {
-	return &retryableKubeAPICall[T]{
-		Retry: retry.
-			NewWithValue(fn).
-			WithCheck(func(_ int, err error) bool {
-				return isNetworkError(err)
-			}).
-			WithMaxTries(defaultTries).
-			WithBackoff(defaultRetryMinBackoff, defaultRetryMaxBackoff),
-	}
+type retryBackoffConfig struct {
+	min time.Duration
+	max time.Duration
 }
 
-func newRetryableKubeAPICall(fn retry.RunFunc) *retryableKubeAPICall[any] {
-	return newRetryableKubeAPICallWithValue(fn.ToValueFunc())
-}
-
-func isNetworkError(err error) bool {
-	if err == nil {
-		return false
-	}
-
-	matchError, _ := regexp.MatchString(errorRegex, err.Error())
-	return errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.ECONNREFUSED) ||
-		errors.Is(err, syscall.ECONNABORTED) ||
-		errors.Is(err, syscall.EPIPE) ||
-		errors.Is(err, io.ErrUnexpectedEOF) ||
-		matchError
+func (s *executor) getRetryBackoffConfig() retryBackoffConfig {
+	return retryBackoffConfig{min: common.RequestRetryBackoffMin, max: s.Config.Kubernetes.RequestRetryBackoffMax.Get()}
 }
 
 type podPhaseError struct {
@@ -213,6 +214,15 @@ func (r *resourceCheckError) Is(err error) bool {
 	return ok
 }
 
+type podServiceError struct {
+	serviceName string
+	exitCode    int
+}
+
+func (p *podServiceError) Error() string {
+	return fmt.Sprintf("Error in service %s: exit code %d", p.serviceName, p.exitCode)
+}
+
 type kubernetesOptions struct {
 	Image    common.Image
 	Services common.Services
@@ -240,8 +250,14 @@ type podConfigPrepareOpts struct {
 type executor struct {
 	executors.AbstractExecutor
 
-	kubeClient  *kubernetes.Clientset
-	kubeConfig  *restclient.Config
+	newKubeClient func(config *restclient.Config) (kubernetes.Interface, error)
+	kubeClient    kubernetes.Interface
+
+	getKubeConfig func(conf *common.KubernetesConfig, overwrites *overwrites) (*restclient.Config, error)
+	kubeConfig    *restclient.Config
+
+	windowsKernelVersion func() string
+
 	pod         *api.Pod
 	credentials *api.Secret
 	options     *kubernetesOptions
@@ -274,7 +290,6 @@ type serviceCreateResponse struct {
 	err     error
 }
 
-// nolint:funlen
 func (s *executor) Prepare(options common.ExecutorPrepareOptions) (err error) {
 	s.AbstractExecutor.PrepareConfiguration(options)
 
@@ -282,9 +297,8 @@ func (s *executor) Prepare(options common.ExecutorPrepareOptions) (err error) {
 		return fmt.Errorf("couldn't prepare overwrites: %w", err)
 	}
 
-	s.pullManager, err = s.preparePullManager(options)
-	if err != nil {
-		return err
+	if err = s.prepareServiceOverwrites(options.Build.Services); err != nil {
+		return fmt.Errorf("couldn't prepare explicit service overwrites: %w", err)
 	}
 
 	s.prepareOptions(options.Build)
@@ -297,12 +311,12 @@ func (s *executor) Prepare(options common.ExecutorPrepareOptions) (err error) {
 		return fmt.Errorf("check defaults error: %w", err)
 	}
 
-	s.kubeConfig, err = getKubeClientConfig(s.Config.Kubernetes, s.configurationOverwrites)
+	s.kubeConfig, err = s.getKubeConfig(s.Config.Kubernetes, s.configurationOverwrites)
 	if err != nil {
 		return fmt.Errorf("getting Kubernetes config: %w", err)
 	}
 
-	s.kubeClient, err = kubernetes.NewForConfig(s.kubeConfig)
+	s.kubeClient, err = s.newKubeClient(s.kubeConfig)
 	if err != nil {
 		return fmt.Errorf("connecting to Kubernetes: %w", err)
 	}
@@ -324,6 +338,12 @@ func (s *executor) Prepare(options common.ExecutorPrepareOptions) (err error) {
 		s.BuildLogger.Println("Using attach strategy to execute scripts...")
 	}
 
+	// pull manager can be prepared once s.options.Image & s.options.Services is set up
+	s.pullManager, err = s.preparePullManager()
+	if err != nil {
+		return err
+	}
+
 	s.BuildLogger.Debugln(fmt.Sprintf("Using helper image: %s:%s", s.helperImageInfo.Name, s.helperImageInfo.Tag))
 
 	if err = s.AbstractExecutor.PrepareBuildAndShell(); err != nil {
@@ -334,32 +354,42 @@ func (s *executor) Prepare(options common.ExecutorPrepareOptions) (err error) {
 		return fmt.Errorf("kubernetes doesn't support shells that require script file")
 	}
 
+	err = s.waitForServices(options.Context)
 	return err
 }
 
-func (s *executor) preparePullManager(options common.ExecutorPrepareOptions) (pull.Manager, error) {
-	var (
-		err                 error
-		pullPolicies        []api.PullPolicy
-		allowedPullPolicies []api.PullPolicy
-	)
-
-	pullPolicies, err = s.getPullPolicies(options.Build.Image.PullPolicies)
+func (s *executor) preparePullManager() (pull.Manager, error) {
+	allowedPullPolicies, err := s.Config.Kubernetes.GetAllowedPullPolicies()
 	if err != nil {
 		return nil, err
 	}
 
-	allowedPullPolicies, err = s.Config.Kubernetes.GetAllowedPullPolicies()
-	if err != nil {
-		return nil, err
+	dockerPullPoliciesPerContainer := map[string][]common.DockerPullPolicy{
+		buildContainerName:          s.options.Image.PullPolicies,
+		helperContainerName:         s.options.Image.PullPolicies,
+		initPermissionContainerName: s.options.Image.PullPolicies,
+	}
+	for i, service := range s.options.Services {
+		containerName := fmt.Sprintf("%s%d", serviceContainerPrefix, i)
+		dockerPullPoliciesPerContainer[containerName] = service.PullPolicies
 	}
 
-	err = s.verifyPullPolicies(pullPolicies, allowedPullPolicies, options.Build.Image.PullPolicies)
-	if err != nil {
-		return nil, fmt.Errorf("failed to pull image '%s': %w", options.Build.Image.Name, err)
+	k8sPullPoliciesPerContainer := map[string][]api.PullPolicy{}
+	for containerName, pullPolicies := range dockerPullPoliciesPerContainer {
+		k8sPullPolicies, err := s.getPullPolicies(pullPolicies)
+		if err != nil {
+			return nil, fmt.Errorf("converting pull policy for container %q: %w", containerName, err)
+		}
+
+		err = s.verifyPullPolicies(k8sPullPolicies, allowedPullPolicies, pullPolicies)
+		if err != nil {
+			return nil, fmt.Errorf("invalid pull policy for container %q: %w", containerName, err)
+		}
+
+		k8sPullPoliciesPerContainer[containerName] = k8sPullPolicies
 	}
 
-	return pull.NewPullManager(pullPolicies, &s.BuildLogger), nil
+	return pull.NewPullManager(k8sPullPoliciesPerContainer, &s.BuildLogger), nil
 }
 
 // getPullPolicies selects the pull_policy configurations originating from
@@ -383,6 +413,11 @@ func (s *executor) verifyPullPolicies(
 	allowedPullPolicies []api.PullPolicy,
 	imagePullPolicies []common.DockerPullPolicy,
 ) error {
+	// Allow an empty pull_policy since it will result in the kubernetes cluster’s default pull_policy being used.
+	if len(pullPolicies) == 0 {
+		return nil
+	}
+
 	for _, policy := range pullPolicies {
 		for _, allowedPolicy := range allowedPullPolicies {
 			if policy == allowedPolicy {
@@ -439,7 +474,7 @@ func (s *executor) prepareHelperImage() (helperimage.Info, error) {
 		}
 	}
 
-	return helperimage.Get(common.REVISION, config)
+	return helperimage.Get(common.VERSION, config)
 }
 
 func (s *executor) retrieveHelperImageConfig() helperimage.Config {
@@ -457,6 +492,7 @@ func (s *executor) retrieveHelperImageConfig() helperimage.Config {
 	cfg.Architecture = common.AppVersion.Architecture
 	if helperimage.OSTypeWindows == common.AppVersion.OS {
 		cfg.OSType = helperimage.OSTypeWindows
+		cfg.KernelVersion = s.windowsKernelVersion()
 	}
 
 	return cfg
@@ -474,13 +510,13 @@ func (s *executor) Run(cmd common.ExecutorCommand) error {
 			err = s.runWithAttach(cmd)
 		}
 
-		if err != nil && s.Build.IsFeatureFlagOn(featureflags.RetrievePodWarningEvents) {
-			s.logPodWarningEvents(k8sEventWarningType)
+		if err != nil {
+			s.logPodWarningEvents(cmd.Context, k8sEventWarningType)
 		}
 
 		var imagePullErr *pull.ImagePullError
 		if errors.As(err, &imagePullErr) {
-			if s.pullManager.UpdatePolicyForImage(attempt, imagePullErr) {
+			if s.pullManager.UpdatePolicyForContainer(attempt, imagePullErr) {
 				s.cleanupResources()
 				s.pod = nil
 				continue
@@ -512,21 +548,23 @@ func (s *executor) watchPodEvents() error {
 	// It also makes it less likely to break something existing since we get the status of the Pod
 	// when it's already failed.
 	// This strategy can be revised in the future if needed.
-	kubeRequest := newRetryableKubeAPICallWithValue(func() (watch.Interface, error) {
+	var err error
+	s.eventsStream, err = retry.WithValueFn(s, func() (watch.Interface, error) {
 		// TODO: handle the context properly with https://gitlab.com/gitlab-org/gitlab-runner/-/issues/27932
 		// kubeAPI: events, watch, FF_PRINT_POD_EVENTS=true
 		return s.kubeClient.CoreV1().Events(s.pod.Namespace).Watch(context.Background(), metav1.ListOptions{
 			FieldSelector: fmt.Sprintf("involvedObject.name=%s", s.pod.Name),
 		})
-	})
+	}).Run()
 
-	var err error
-	s.eventsStream, err = kubeRequest.RunValue()
 	return err
 }
 
 func (s *executor) printPodEvents() {
-	w := tabwriter.NewWriter(s.BuildLogger.Stderr(), 3, 1, 3, ' ', 0)
+	wc := s.BuildLogger.Stream(buildlogger.StreamExecutorLevel, buildlogger.Stderr)
+	defer wc.Close()
+
+	w := tabwriter.NewWriter(wc, 3, 1, 3, ' ', 0)
 	_, _ = fmt.Fprintln(w, "Type\tReason\tMessage")
 
 	// The s.eventsStream.Stop method will be called by the caller
@@ -542,23 +580,20 @@ func (s *executor) printPodEvents() {
 	}
 }
 
-func (s *executor) logPodWarningEvents(eventType string) {
+func (s *executor) logPodWarningEvents(ctx context.Context, eventType string) {
 	if s.pod == nil {
 		return
 	}
 
-	kubeRequest := newRetryableKubeAPICallWithValue(func() (*api.EventList, error) {
-		// TODO: handle the context properly with https://gitlab.com/gitlab-org/gitlab-runner/-/issues/27932
-		// kubeAPI: events, list, FF_RETRIEVE_POD_WARNING_EVENTS=true
+	events, err := retry.WithValueFn(s, func() (*api.EventList, error) {
+		// kubeAPI: events, list
 		return s.kubeClient.CoreV1().Events(s.pod.Namespace).
-			List(context.Background(), metav1.ListOptions{
+			List(ctx, metav1.ListOptions{
 				FieldSelector: fmt.Sprintf("involvedObject.name=%s,type=%s", s.pod.Name, eventType),
 			})
-	})
-
-	events, err := kubeRequest.RunValue()
+	}).Run()
 	if err != nil {
-		s.BuildLogger.Errorln(fmt.Sprintf("Error retrieving events list: %s", err.Error()))
+		s.BuildLogger.Debugln(fmt.Sprintf("Error retrieving events list: %s", err.Error()))
 		return
 	}
 
@@ -591,8 +626,12 @@ func (s *executor) runWithExecLegacy(cmd common.ExecutorCommand) error {
 		cmd.Script,
 	))
 
+	stdout, stderr := s.getExecutorIoWriters()
+	defer stdout.Close()
+	defer stderr.Close()
+
 	select {
-	case err := <-s.runInContainerWithExec(ctx, containerName, containerCommand, cmd.Script):
+	case err := <-s.runInContainerWithExec(ctx, containerName, containerCommand, cmd.Script, stdout, stderr):
 		s.BuildLogger.Debugln(fmt.Sprintf("Container %q exited with error: %v", containerName, err))
 		var exitError exec.CodeExitError
 		if err != nil && errors.As(err, &exitError) {
@@ -605,25 +644,27 @@ func (s *executor) runWithExecLegacy(cmd common.ExecutorCommand) error {
 	}
 }
 
+//nolint:gocognit
 func (s *executor) setupPodLegacy(ctx context.Context) error {
 	if s.pod != nil {
 		return nil
 	}
 
-	err := s.setupCredentials(ctx)
+	err := s.setupBuildNamespace(ctx)
 	if err != nil {
 		return err
 	}
 
-	var initContainers []api.Container
-	if s.Build.IsFeatureFlagOn(featureflags.UseDumbInitWithKubernetesExecutor) &&
-		s.helperImageInfo.OSType != helperimage.OSTypeWindows {
-		permissionsInitContainer, err := s.buildPermissionsInitContainer(s.helperImageInfo.OSType)
-		if err != nil {
-			return fmt.Errorf("building permissions init container: %w", err)
-		}
-		initContainers = append(initContainers, permissionsInitContainer)
+	err = s.setupCredentials(ctx)
+	if err != nil {
+		return err
 	}
+
+	initContainers, err := s.buildInitContainers()
+	if err != nil {
+		return err
+	}
+
 	err = s.setupBuildPod(ctx, initContainers)
 	if err != nil {
 		return err
@@ -632,6 +673,27 @@ func (s *executor) setupPodLegacy(ctx context.Context) error {
 	if s.Build.IsFeatureFlagOn(featureflags.PrintPodEvents) {
 		if err := s.handlePodEvents(); err != nil {
 			return err
+		}
+	}
+
+	if s.Build.IsFeatureFlagOn(featureflags.KubernetesHonorEntrypoint) {
+		err := s.captureContainerLogs(ctx, buildContainerName, &entrypointLogForwarder{
+			Sink: s.BuildLogger.Stream(buildlogger.StreamExecutorLevel, buildlogger.Stdout),
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	if s.shouldUseStartupProbe() {
+		// If we honor the image's entrypoint, we need to wait until the entrypoint has started the shell. We do this by
+		// leveraging a startup probe, thus we need to wait for the build container being ready, before we can continue
+		status, err := waitForPodRunning(ctx, s.kubeClient, s.pod, io.Discard, s.Config.Kubernetes, buildContainerName)
+		if err != nil {
+			return fmt.Errorf("waiting for pod running: %w", err)
+		}
+		if status != api.PodRunning {
+			return fmt.Errorf("pod failed to enter running state: %s", status)
 		}
 	}
 
@@ -663,7 +725,7 @@ func (s *executor) runWithAttach(cmd common.ExecutorCommand) error {
 		cmd.Script,
 	))
 
-	podStatusCh := s.watchPodStatus(ctx)
+	podStatusCh := s.watchPodStatus(ctx, checkExtendedPodStatusNoOp)
 
 	select {
 	case err := <-s.runInContainer(ctx, cmd.Stage, containerName, containerCommand):
@@ -675,13 +737,49 @@ func (s *executor) runWithAttach(cmd common.ExecutorCommand) error {
 
 		return err
 	case err := <-podStatusCh:
-		if IsKubernetesPodNotFoundError(err) {
+		if IsKubernetesPodNotFoundError(err) || IsKubernetesPodFailedError(err) {
 			return err
 		}
 
 		return &common.BuildError{Inner: err}
 	case <-ctx.Done():
+		s.remoteStageStatusMutex.Lock()
+		defer s.remoteStageStatusMutex.Unlock()
+		script := s.stageCancellationScript(string(cmd.Stage))
+		s.BuildLogger.Debugln("Running job cancellation script:", script)
+		if !s.remoteStageStatus.IsExited() {
+			err := <-s.runInContainerWithExec(
+				s.Context,
+				containerName,
+				s.BuildShell.DockerCommand,
+				script,
+				nil, nil,
+			)
+
+			s.BuildLogger.Debugln("Job cancellation script exited with error:", err)
+		}
 		return fmt.Errorf("build aborted")
+	}
+}
+
+func (s *executor) stageCancellationScript(stage string) string {
+	switch s.Shell().Shell {
+	case shells.SNPwsh, shells.SNPowershell:
+		return "$processId=(Get-WmiObject Win32_Process -Filter \"CommandLine LIKE '%" +
+			s.scriptName(stage) + "%'\").ProcessId;If($processId) { Stop-Process -Id $processId; }"
+	default:
+		// ps command is not available on all unix-like OS
+		// To bypass this limitation, we use the following command to search for existing PIDs in the /proc directory
+		// Some post processing are then made to only display the process PID and the command line executed.
+		searchPIDs := "for prc in /proc/[0-9]*/cmdline; do (printf \"$prc \"; cat -A \"$prc\") | " +
+			"sed 's/\\^@/ /g;s|/proc/||;s|/cmdline||'; echo; done"
+
+		// a filtration is made to only keep those related to the ongoing stage script name
+		// The subprocess of each PIDs is also retrieve if any.
+		return "kill -TERM $(for item in $(" + searchPIDs + " | grep -e '" +
+			s.scriptName(stage) +
+			" $' | awk '{print $1}'); do test -f /proc/${item}/task/${item}/children" +
+			" && cat /proc/${item}/task/${item}/children && echo; done) 2> /dev/null"
 	}
 }
 
@@ -690,17 +788,20 @@ func (s *executor) ensurePodsConfigured(ctx context.Context) error {
 		return nil
 	}
 
-	err := s.setupCredentials(ctx)
-	if err != nil {
+	if err := s.setupBuildNamespace(ctx); err != nil {
+		return fmt.Errorf("setting up build namespace: %w", err)
+	}
+
+	if err := s.setupCredentials(ctx); err != nil {
 		return fmt.Errorf("setting up credentials: %w", err)
 	}
 
-	permissionsInitContainer, err := s.buildPermissionsInitContainer(s.helperImageInfo.OSType)
+	initContainers, err := s.buildInitContainers()
 	if err != nil {
-		return fmt.Errorf("building permissions init container: %w", err)
+		return err
 	}
-	err = s.setupBuildPod(ctx, []api.Container{permissionsInitContainer})
-	if err != nil {
+
+	if err := s.setupBuildPod(ctx, initContainers); err != nil {
 		return fmt.Errorf("setting up build pod: %w", err)
 	}
 
@@ -710,12 +811,69 @@ func (s *executor) ensurePodsConfigured(ctx context.Context) error {
 		}
 	}
 
-	var out io.Writer = s.BuildLogger.Stderr()
-	if s.Build.IsFeatureFlagOn(featureflags.PrintPodEvents) {
-		out = io.Discard
+	var out io.WriteCloser = buildlogger.NewNopCloser(io.Discard)
+	if !s.Build.IsFeatureFlagOn(featureflags.PrintPodEvents) {
+		out = s.BuildLogger.Stream(buildlogger.StreamExecutorLevel, buildlogger.Stderr)
+	}
+	defer out.Close()
+
+	if err := s.waitForPod(ctx, out); err != nil {
+		return err
+	}
+	out.Close()
+
+	if err := s.setupTrappingScripts(ctx); err != nil {
+		return fmt.Errorf("setting up trapping scripts on emptyDir: %w", err)
 	}
 
-	status, err := waitForPodRunning(ctx, s.kubeClient, s.pod, out, s.Config.Kubernetes)
+	// start pulling in logs from the build container, to capture entrypoint logs
+	if s.Build.IsFeatureFlagOn(featureflags.KubernetesHonorEntrypoint) {
+		err := s.captureContainerLogs(ctx, buildContainerName, &entrypointLogForwarder{
+			Sink: s.BuildLogger.Stream(buildlogger.StreamExecutorLevel, buildlogger.Stdout),
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	// This starts the log processing, where we run the helper bin (in the helper container) to pull logs from the
+	// logfile.
+	go s.processLogs(ctx)
+
+	// This pulls the services containers logs directly from the kubeapi and pushes them into the buildlogger.
+	s.captureServiceContainersLogs(ctx, s.pod.Spec.Containers)
+
+	return nil
+}
+
+func (s *executor) buildInitContainers() ([]api.Container, error) {
+	var initContainers []api.Container
+
+	if s.Build.IsFeatureFlagOn(featureflags.DisableUmaskForKubernetesExecutor) {
+		uidGidCollectorInitContainer, err := s.buildUiGidCollector(s.helperImageInfo.OSType)
+		if err != nil {
+			return nil, fmt.Errorf("building umask init container: %w", err)
+		}
+
+		initContainers = append(initContainers, uidGidCollectorInitContainer)
+	}
+
+	if !s.Build.IsFeatureFlagOn(featureflags.UseLegacyKubernetesExecutionStrategy) ||
+		(s.Build.IsFeatureFlagOn(featureflags.UseDumbInitWithKubernetesExecutor) &&
+			s.helperImageInfo.OSType != helperimage.OSTypeWindows) {
+		permissionsInitContainer, err := s.buildPermissionsInitContainer(s.helperImageInfo.OSType)
+		if err != nil {
+			return nil, fmt.Errorf("building permissions init container: %w", err)
+		}
+
+		initContainers = append(initContainers, permissionsInitContainer)
+	}
+
+	return initContainers, nil
+}
+
+func (s *executor) waitForPod(ctx context.Context, writer io.WriteCloser) error {
+	status, err := waitForPodRunning(ctx, s.kubeClient, s.pod, writer, s.Config.Kubernetes, buildContainerName)
 	if err != nil {
 		return fmt.Errorf("waiting for pod running: %w", err)
 	}
@@ -724,14 +882,13 @@ func (s *executor) ensurePodsConfigured(ctx context.Context) error {
 		return fmt.Errorf("pod failed to enter running state: %s", status)
 	}
 
-	err = s.setupTrappingScripts(ctx)
-	if err != nil {
-		return fmt.Errorf("setting up trapping scripts on emptyDir: %w", err)
+	if !s.Build.IsFeatureFlagOn(featureflags.WaitForPodReachable) {
+		return nil
 	}
 
-	go s.processLogs(ctx)
-
-	s.captureContainersLogs(ctx, s.pod.Spec.Containers)
+	if err := WaitForPodReachable(ctx, s.kubeClient, s.pod, s.Config.Kubernetes); err != nil {
+		return fmt.Errorf("pod failed to become attachable %v", err)
+	}
 
 	return nil
 }
@@ -775,7 +932,7 @@ func (s *executor) getContainerInfo(cmd common.ExecutorCommand) (string, []strin
 			// We use redirection here since the "gitlab-runner-build" helper doesn't pass input args
 			// to the shell it executes, so we technically pass the script to the stdin of the underlying shell
 			// translates roughly to "gitlab-runner-build <<< /stage/script/path.sh"
-			containerCommand = append(
+			containerCommand = append( //nolint:gocritic
 				s.helperImageInfo.Cmd,
 				"<<<",
 				s.scriptPath(cmd.Stage),
@@ -799,13 +956,13 @@ func (s *executor) initContainerResources() api.ResourceRequirements {
 }
 
 func (s *executor) buildPermissionsInitContainer(os string) (api.Container, error) {
-	pullPolicy, err := s.pullManager.GetPullPolicyFor(s.getHelperImage())
+	pullPolicy, err := s.pullManager.GetPullPolicyFor(helperContainerName)
 	if err != nil {
 		return api.Container{}, fmt.Errorf("getting pull policy for permissions init container: %w", err)
 	}
 
 	container := api.Container{
-		Name:            "init-permissions",
+		Name:            initPermissionContainerName,
 		Image:           s.getHelperImage(),
 		VolumeMounts:    s.getVolumeMounts(),
 		ImagePullPolicy: pullPolicy,
@@ -857,13 +1014,52 @@ func (s *executor) buildPermissionsInitContainer(os string) (api.Container, erro
 	return container, nil
 }
 
+func (s *executor) buildUiGidCollector(os string) (api.Container, error) {
+	opts := containerBuildOpts{
+		name:            "init-build-uid-gid-collector",
+		image:           s.options.Image.Name,
+		imageDefinition: s.options.Image,
+		requests:        s.configurationOverwrites.buildRequests,
+		limits:          s.configurationOverwrites.buildLimits,
+		securityContext: s.Config.Kubernetes.GetContainerSecurityContext(
+			s.Config.Kubernetes.BuildContainerSecurityContext,
+			s.defaultCapDrop()...,
+		),
+	}
+
+	err := s.verifyAllowedImages(opts)
+	if err != nil {
+		return api.Container{}, err
+	}
+
+	pullPolicy, err := s.pullManager.GetPullPolicyFor(opts.name)
+	if err != nil {
+		return api.Container{}, err
+	}
+
+	container := api.Container{
+		Name:            opts.name,
+		Image:           opts.image,
+		VolumeMounts:    s.getVolumeMounts(),
+		ImagePullPolicy: pullPolicy,
+		// let's use build container resources
+		Resources:       api.ResourceRequirements{Limits: opts.limits, Requests: opts.requests},
+		SecurityContext: opts.securityContext,
+	}
+
+	if os == helperimage.OSTypeLinux {
+		container.Command = []string{"sh", "-c", fmt.Sprintf("> %s/%s", s.RootDir(), shells.BuildUiGidFile)}
+	}
+
+	return container, nil
+}
+
 func (s *executor) buildRedirectionCmd(shell string) string {
-	switch shell {
-	// powershell outputs utf16, so we re-encode the output to utf8
-	// this is important because our json decoder that detects the exit status
-	// of a job requires utf8.Converting command output to strings with %{"$_"}
-	// prevents a powershell complaint about native command output on stderr.
-	case shells.SNPowershell:
+	if shell == shells.SNPowershell {
+		// powershell outputs utf16, so we re-encode the output to utf8
+		// this is important because our json decoder that detects the exit status
+		// of a job requires utf8.Converting command output to strings with %{"$_"}
+		// prevents a powershell complaint about native command output on stderr.
 		return fmt.Sprintf("2>&1 | %%{ \"$_\" } | Out-File -Append -Encoding UTF8 %s", s.logFile())
 	}
 
@@ -874,13 +1070,17 @@ func (s *executor) processLogs(ctx context.Context) {
 	processor := s.newLogProcessor()
 	logsCh, errCh := processor.Process(ctx)
 
+	// todo: update kubernetes log processor to support separate stdout/stderr streams
+	logger := s.BuildLogger.Stream(buildlogger.StreamWorkLevel, buildlogger.Stdout)
+	defer logger.Close()
+
 	for {
 		select {
 		case line, ok := <-logsCh:
 			if !ok {
 				return
 			}
-			s.forwardLogLine(line)
+			s.forwardLogLine(logger, line)
 		case err, ok := <-errCh:
 			if !ok {
 				continue
@@ -897,10 +1097,10 @@ func (s *executor) processLogs(ctx context.Context) {
 	}
 }
 
-func (s *executor) forwardLogLine(line string) {
+func (s *executor) forwardLogLine(w io.Writer, line string) {
 	var status shells.StageCommandStatus
 	if !status.TryUnmarshal(line) {
-		if _, err := s.writeRunnerLog(line); err != nil {
+		if _, err := w.Write([]byte(line)); err != nil {
 			s.BuildLogger.Warningln(fmt.Sprintf("Error writing log line to trace: %v", err))
 		}
 
@@ -915,18 +1115,6 @@ func (s *executor) forwardLogLine(line string) {
 	if status.IsExited() {
 		s.remoteProcessTerminated <- status
 	}
-}
-
-func (s *executor) writeRunnerLog(log string) (int, error) {
-	size := len(log)
-
-	if size > common.DefaultReaderBufferSize && string(log[size-1]) == "\n" {
-		log = log[:size-1]
-	}
-
-	// todo:
-	// build logger: update kubernetes log processor to support separate stdout/stderr streams
-	return s.BuildLogger.Stdout().Write([]byte(log))
 }
 
 // getExitCode tries to extract the exit code from an inner exec.CodeExitError
@@ -970,12 +1158,18 @@ func (s *executor) saveScriptOnEmptyDir(ctx context.Context, scriptName, contain
 	}
 	s.BuildLogger.Debugln(fmt.Sprintf("Saving stage script %s on Container %q", saveScript, containerName))
 
+	stdout, stderr := s.getExecutorIoWriters()
+	defer stdout.Close()
+	defer stderr.Close()
+
 	select {
 	case err := <-s.runInContainerWithExec(
 		ctx,
 		containerName,
 		s.BuildShell.DockerCommand,
 		saveScript,
+		stdout,
+		stderr,
 	):
 		s.BuildLogger.Debugln(fmt.Sprintf("Container %q exited with error: %v", containerName, err))
 		var exitError exec.CodeExitError
@@ -1036,12 +1230,12 @@ func (s *executor) cleanupResources() {
 	defer cancel()
 
 	if s.pod != nil {
-		kubeRequest := newRetryableKubeAPICall(func() error {
+		kubeRequest := retry.WithFn(s, func() error {
 			// kubeAPI: pods, delete
 			return s.kubeClient.CoreV1().
 				Pods(s.pod.Namespace).
 				Delete(ctx, s.pod.Name, metav1.DeleteOptions{
-					GracePeriodSeconds: s.Config.Kubernetes.GetCleanupGracePeriodSeconds(),
+					GracePeriodSeconds: s.Config.Kubernetes.CleanupGracePeriodSeconds,
 					PropagationPolicy:  &PropagationPolicy,
 				})
 		})
@@ -1052,50 +1246,35 @@ func (s *executor) cleanupResources() {
 	}
 
 	if s.credentials != nil && len(s.credentials.OwnerReferences) == 0 {
-		kubeRequest := newRetryableKubeAPICall(func() error {
+		kubeRequest := retry.WithFn(s, func() error {
 			// kubeAPI: secrets, delete
 			return s.kubeClient.CoreV1().
 				Secrets(s.configurationOverwrites.namespace).
 				Delete(ctx, s.credentials.Name, metav1.DeleteOptions{
-					GracePeriodSeconds: s.Config.Kubernetes.GetCleanupGracePeriodSeconds(),
+					GracePeriodSeconds: s.Config.Kubernetes.CleanupGracePeriodSeconds,
 				})
 		})
 		if err := kubeRequest.Run(); err != nil {
 			s.BuildLogger.Errorln(fmt.Sprintf("Error cleaning up secrets: %s", err.Error()))
 		}
 	}
+
+	err := s.teardownBuildNamespace(ctx)
+	if err != nil {
+		s.BuildLogger.Errorln(fmt.Sprintf("Error tearing down namespace: %s", err.Error()))
+	}
 }
 
-//nolint:funlen
 func (s *executor) buildContainer(opts containerBuildOpts) (api.Container, error) {
-	// check if the image/service is allowed
-	internalImages := []string{
-		s.ExpandValue(s.Config.Kubernetes.Image),
-		s.ExpandValue(s.helperImageInfo.Name),
-	}
+	var envVars []common.JobVariable
 
-	var (
-		optionName    string
-		allowedImages []string
-		envVars       []common.JobVariable
-	)
 	if strings.HasPrefix(opts.name, serviceContainerPrefix) {
-		optionName = "services"
-		allowedImages = s.Config.Kubernetes.AllowedServices
 		envVars = s.getServiceVariables(opts.imageDefinition)
 	} else if opts.name == buildContainerName {
-		optionName = "images"
-		allowedImages = s.Config.Kubernetes.AllowedImages
 		envVars = s.Build.GetAllVariables().PublicOrInternal()
 	}
 
-	verifyAllowedImageOptions := common.VerifyAllowedImageOptions{
-		Image:          opts.image,
-		OptionName:     optionName,
-		AllowedImages:  allowedImages,
-		InternalImages: internalImages,
-	}
-	err := common.VerifyAllowedImage(verifyAllowedImageOptions, s.BuildLogger)
+	err := s.verifyAllowedImages(opts)
 	if err != nil {
 		return api.Container{}, err
 	}
@@ -1123,7 +1302,7 @@ func (s *executor) buildContainer(opts containerBuildOpts) (api.Container, error
 		}
 	}
 
-	pullPolicy, err := s.pullManager.GetPullPolicyFor(opts.image)
+	pullPolicy, err := s.pullManager.GetPullPolicyFor(opts.name)
 	if err != nil {
 		return api.Container{}, err
 	}
@@ -1137,10 +1316,7 @@ func (s *executor) buildContainer(opts containerBuildOpts) (api.Container, error
 		Command:         command,
 		Args:            args,
 		Env:             buildVariables(envVars),
-		Resources: api.ResourceRequirements{
-			Limits:   opts.limits,
-			Requests: opts.requests,
-		},
+		Resources:       api.ResourceRequirements{Limits: opts.limits, Requests: opts.requests},
 		Ports:           containerPorts,
 		VolumeMounts:    s.getVolumeMounts(),
 		SecurityContext: opts.securityContext,
@@ -1151,7 +1327,49 @@ func (s *executor) buildContainer(opts containerBuildOpts) (api.Container, error
 	return container, nil
 }
 
-func (s *executor) getCommandAndArgs(imageDefinition common.Image, command ...string) ([]string, []string) {
+func (s *executor) verifyAllowedImages(opts containerBuildOpts) error {
+	// check if the image/service is allowed
+	internalImages := []string{
+		s.ExpandValue(s.Config.Kubernetes.Image),
+		s.ExpandValue(s.helperImageInfo.Name),
+	}
+
+	var (
+		optionName    string
+		allowedImages []string
+	)
+	if strings.HasPrefix(opts.name, serviceContainerPrefix) {
+		optionName = "services"
+		allowedImages = s.Config.Kubernetes.AllowedServices
+	} else if opts.name == buildContainerName {
+		optionName = "images"
+		allowedImages = s.Config.Kubernetes.AllowedImages
+	}
+
+	verifyAllowedImageOptions := common.VerifyAllowedImageOptions{
+		Image:          opts.image,
+		OptionName:     optionName,
+		AllowedImages:  allowedImages,
+		InternalImages: internalImages,
+	}
+
+	return common.VerifyAllowedImage(verifyAllowedImageOptions, s.BuildLogger)
+}
+
+func (s *executor) shouldUseStartupProbe() bool {
+	honorEntrypoint := s.Build.IsFeatureFlagOn(featureflags.KubernetesHonorEntrypoint)
+	legacyExecMode := s.Build.IsFeatureFlagOn(featureflags.UseLegacyKubernetesExecutionStrategy)
+
+	// For attach mode, the system waits until the entrypoint ran and the shell is spawned anyway, regardless if there is
+	// something running as part of the entrypoint or not. For legacy exec mode, we don't wait for the entrypoint (we run
+	// a separate process as opposed to attaching to the "main" process), thus we need a signal when the entrypoint is
+	// done and the shell is spawned. However, when in exec mode and ignoring the image's entrypoint (thus only starting
+	// the shell), we don't really have to wait, either.
+	// Thus, in summary: We only need a startupProbe if we run in exec mode *and* honor the image's entrypoint.
+	return honorEntrypoint && legacyExecMode
+}
+
+func (s *executor) getCommandAndArgs(imageDefinition common.Image, command ...string) (retCommand []string, retArgs []string) {
 	if s.Build.IsFeatureFlagOn(featureflags.KubernetesHonorEntrypoint) {
 		return []string{}, command
 	}
@@ -1173,11 +1391,23 @@ func (s *executor) logFile() string {
 }
 
 func (s *executor) logsDir() string {
-	return fmt.Sprintf("/logs-%d-%d", s.Build.JobInfo.ProjectID, s.Build.JobResponse.ID)
+	return s.baseDir(defaultLogsBaseDir,
+		s.Config.Kubernetes.LogsBaseDir, s.Build.JobInfo.ProjectID, s.Build.JobResponse.ID)
 }
 
 func (s *executor) scriptsDir() string {
-	return fmt.Sprintf("/scripts-%d-%d", s.Build.JobInfo.ProjectID, s.Build.JobResponse.ID)
+	return s.baseDir(defaultScriptsBaseDir,
+		s.Config.Kubernetes.ScriptsBaseDir, s.Build.JobInfo.ProjectID, s.Build.JobResponse.ID)
+}
+
+func (s *executor) baseDir(defaultBaseDir, configDir string, projectId, jobId int64) string {
+	baseDir := defaultBaseDir
+	if configDir != "" {
+		// if path ends with one or more / or \, drop it
+		configDir = strings.TrimRight(configDir, "/\\")
+		baseDir = configDir + defaultBaseDir
+	}
+	return fmt.Sprintf("%s-%d-%d", baseDir, projectId, jobId)
 }
 
 func (s *executor) scriptPath(stage common.BuildStage) string {
@@ -1263,10 +1493,11 @@ func (s *executor) getVolumeMountsForConfig() []api.VolumeMount {
 
 	for _, mount := range s.Config.Kubernetes.Volumes.PVCs {
 		mounts = append(mounts, api.VolumeMount{
-			Name:      s.Build.GetAllVariables().ExpandValue(mount.Name),
-			MountPath: s.Build.GetAllVariables().ExpandValue(mount.MountPath),
-			SubPath:   s.Build.GetAllVariables().ExpandValue(mount.SubPath),
-			ReadOnly:  mount.ReadOnly,
+			Name:             s.Build.GetAllVariables().ExpandValue(mount.Name),
+			MountPath:        s.Build.GetAllVariables().ExpandValue(mount.MountPath),
+			SubPath:          s.Build.GetAllVariables().ExpandValue(mount.SubPath),
+			ReadOnly:         mount.ReadOnly,
+			MountPropagation: (*api.MountPropagationMode)(mount.MountPropagation),
 		})
 	}
 
@@ -1471,6 +1702,10 @@ func (s *executor) getVolumesForEmptyDirs() []api.Volume {
 }
 
 func (s *executor) parseVolumeSizeLimit(volume common.KubernetesEmptyDir) *resource.Quantity {
+	if strings.Trim(volume.SizeLimit, " ") == "" {
+		return nil
+	}
+
 	quantity, err := resource.ParseQuantity(volume.SizeLimit)
 	if err != nil {
 		s.BuildLogger.Warningln(fmt.Sprintf("invalid limit quantity %q for empty volume %q: %v", volume.SizeLimit, volume.Name, err))
@@ -1552,7 +1787,7 @@ func (s *executor) isSharedBuildsDirRequired() bool {
 func (s *executor) setupCredentials(ctx context.Context) error {
 	s.BuildLogger.Debugln("Setting up secrets")
 
-	authConfigs, err := auth.ResolveConfigs(s.Build.GetDockerAuthConfig(), s.Shell().User, s.Build.Credentials)
+	authConfigs, err := auth.ResolveConfigs(s.Build.GetDockerAuthConfig(), s.Shell().User, s.Build.Credentials, &s.BuildLogger)
 	if err != nil {
 		return err
 	}
@@ -1578,10 +1813,9 @@ func (s *executor) setupCredentials(ctx context.Context) error {
 	secret.Data = map[string][]byte{}
 	secret.Data[api.DockerConfigKey] = dockerCfgContent
 
-	kubeRequest := newRetryableKubeAPICallWithValue(func() (*api.Secret, error) {
+	s.credentials, err = retry.WithValueFn(s, func() (*api.Secret, error) {
 		return s.requestSecretCreation(ctx, &secret, s.configurationOverwrites.namespace)
-	})
-	s.credentials, err = kubeRequest.RunValue()
+	}).Run()
 	return err
 }
 
@@ -1624,6 +1858,40 @@ func (s *executor) getHostAliases() ([]api.HostAlias, error) {
 	return createHostAliases(s.options.Services, s.Config.Kubernetes.GetHostAliases())
 }
 
+func (s *executor) setupBuildNamespace(ctx context.Context) error {
+	if !s.Config.Kubernetes.NamespacePerJob {
+		return nil
+	}
+	s.BuildLogger.Debugln("Setting up build namespace")
+
+	nsconfig := api.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: s.configurationOverwrites.namespace,
+		},
+	}
+
+	// kubeAPI: namespaces, create
+	_, err := s.kubeClient.CoreV1().Namespaces().Create(ctx, &nsconfig, metav1.CreateOptions{})
+	if err != nil {
+		return fmt.Errorf("failed to create namespace: %w", err)
+	}
+	return err
+}
+func (s *executor) teardownBuildNamespace(ctx context.Context) error {
+	if !s.Config.Kubernetes.NamespacePerJob {
+		return nil
+	}
+
+	s.BuildLogger.Debugln("Tearing down build namespace")
+
+	// kubeAPI: namespaces, delete
+	err := s.kubeClient.CoreV1().Namespaces().Delete(ctx, s.configurationOverwrites.namespace, metav1.DeleteOptions{})
+	if err != nil {
+		return fmt.Errorf("failed to delete namespace: %w", err)
+	}
+	return nil
+}
+
 func (s *executor) setupBuildPod(ctx context.Context, initContainers []api.Container) error {
 	s.BuildLogger.Debugln("Setting up build pod")
 
@@ -1645,7 +1913,7 @@ func (s *executor) setupBuildPod(ctx context.Context, initContainers []api.Conta
 
 	if s.Build.IsFeatureFlagOn(featureflags.UseAdvancedPodSpecConfiguration) {
 		s.BuildLogger.Warningln("Advanced Pod Spec configuration enabled, merging the provided PodSpec to the generated one. " +
-			"This is an alpha feature and is subject to change. Feedback is collected in this issue: " +
+			"This is a beta feature and is subject to change. Feedback is collected in this issue: " +
 			"https://gitlab.com/gitlab-org/gitlab-runner/-/issues/29659 ...")
 		podConfig.Spec, err = s.applyPodSpecMerge(&podConfig.Spec)
 		if err != nil {
@@ -1655,10 +1923,9 @@ func (s *executor) setupBuildPod(ctx context.Context, initContainers []api.Conta
 
 	s.BuildLogger.Debugln("Creating build pod")
 
-	kubeRequest := newRetryableKubeAPICallWithValue(func() (*api.Pod, error) {
+	s.pod, err = retry.WithValueFn(s, func() (*api.Pod, error) {
 		return s.requestPodCreation(ctx, &podConfig, s.configurationOverwrites.namespace)
-	})
-	s.pod, err = kubeRequest.RunValue()
+	}).Run()
 	if err != nil {
 		return err
 	}
@@ -1784,6 +2051,10 @@ func (s *executor) defaultCapDrop() []string {
 }
 
 func (s *executor) prepareImagePullSecrets() []api.LocalObjectReference {
+	if s.Config.Kubernetes.UseServiceAccountImagePullSecrets {
+		return nil
+	}
+
 	var imagePullSecrets []api.LocalObjectReference
 	for _, imagePullSecret := range s.Config.Kubernetes.ImagePullSecrets {
 		imagePullSecrets = append(imagePullSecrets, api.LocalObjectReference{Name: imagePullSecret})
@@ -1801,12 +2072,13 @@ func (s *executor) preparePodServices() ([]api.Container, error) {
 	podServices := make([]api.Container, len(s.options.Services))
 
 	for i, service := range s.options.Services {
+		name := fmt.Sprintf("%s%d", serviceContainerPrefix, i)
 		podServices[i], err = s.buildContainer(containerBuildOpts{
-			name:            fmt.Sprintf("%s%d", serviceContainerPrefix, i),
+			name:            name,
 			image:           service.Name,
 			imageDefinition: service,
-			requests:        s.configurationOverwrites.serviceRequests,
-			limits:          s.configurationOverwrites.serviceLimits,
+			requests:        s.configurationOverwrites.getServiceResourceRequests(name),
+			limits:          s.configurationOverwrites.getServiceResourceLimits(name),
 			securityContext: s.Config.Kubernetes.GetContainerSecurityContext(
 				s.Config.Kubernetes.ServiceContainerSecurityContext,
 				s.defaultCapDrop()...,
@@ -1834,18 +2106,19 @@ func (s *executor) preparePodConfig(opts podConfigPrepareOpts) (api.Pod, error) 
 			Annotations: opts.annotations,
 		},
 		Spec: api.PodSpec{
-			Volumes:            s.getVolumes(),
-			SchedulerName:      s.Config.Kubernetes.SchedulerName,
-			ServiceAccountName: s.configurationOverwrites.serviceAccount,
-			RestartPolicy:      api.RestartPolicyNever,
-			NodeSelector:       s.configurationOverwrites.nodeSelector,
-			Tolerations:        s.Config.Kubernetes.GetNodeTolerations(),
-			InitContainers:     opts.initContainers,
+			Volumes:                      s.getVolumes(),
+			SchedulerName:                s.Config.Kubernetes.SchedulerName,
+			ServiceAccountName:           s.configurationOverwrites.serviceAccount,
+			AutomountServiceAccountToken: s.Config.Kubernetes.AutomountServiceAccountToken,
+			RestartPolicy:                api.RestartPolicyNever,
+			NodeSelector:                 s.configurationOverwrites.nodeSelector,
+			Tolerations:                  s.getPodTolerations(),
+			InitContainers:               opts.initContainers,
 			Containers: append([]api.Container{
 				buildContainer,
 				helperContainer,
 			}, opts.services...),
-			TerminationGracePeriodSeconds: s.Config.Kubernetes.GetPodTerminationGracePeriodSeconds(),
+			TerminationGracePeriodSeconds: s.Config.Kubernetes.PodTerminationGracePeriodSeconds,
 			ActiveDeadlineSeconds:         s.getPodActiveDeadlineSeconds(),
 			ImagePullSecrets:              opts.imagePullSecrets,
 			SecurityContext:               s.Config.Kubernetes.GetPodSecurityContext(),
@@ -1859,6 +2132,34 @@ func (s *executor) preparePodConfig(opts podConfigPrepareOpts) (api.Pod, error) 
 	}
 
 	return pod, nil
+}
+
+// getPodTolerations returns a list of pod tolerations converted from map
+// entries in the kubernetes configuration, and possibly from map entries
+// generated from job variables, if overwrite is allowed.
+func (s *executor) getPodTolerations() []api.Toleration {
+	var tolerations []api.Toleration
+
+	for keyvalue, effect := range s.configurationOverwrites.nodeTolerations {
+		newToleration := api.Toleration{
+			Key:      keyvalue,
+			Operator: api.TolerationOpExists,
+			Effect:   api.TaintEffect(effect),
+		}
+
+		if strings.Contains(keyvalue, "=") {
+			parts := strings.SplitN(keyvalue, "=", 2)
+			newToleration.Key = parts[0]
+			if len(parts) > 1 {
+				newToleration.Value = parts[1]
+			}
+			newToleration.Operator = api.TolerationOpEqual
+		}
+
+		tolerations = append(tolerations, newToleration)
+	}
+
+	return tolerations
 }
 
 // getPodActiveDeadlineSeconds returns the effective build/job timeout
@@ -1884,6 +2185,11 @@ func (s *executor) getPodActiveDeadlineSeconds() *int64 {
 }
 
 func (s *executor) createBuildAndHelperContainers() (api.Container, api.Container, error) {
+	buildCmd, err := s.getContainerCommand(buildContainerName)
+	if err != nil {
+		return api.Container{}, api.Container{}, err
+	}
+
 	buildContainer, err := s.buildContainer(containerBuildOpts{
 		name:            buildContainerName,
 		image:           s.options.Image.Name,
@@ -1894,12 +2200,16 @@ func (s *executor) createBuildAndHelperContainers() (api.Container, api.Containe
 			s.Config.Kubernetes.BuildContainerSecurityContext,
 			s.defaultCapDrop()...,
 		),
-		command: s.getBuildAndHelperContainersCommand(),
+		command: buildCmd,
 	})
 	if err != nil {
 		return api.Container{}, api.Container{}, fmt.Errorf("building build container: %w", err)
 	}
 
+	helperCmd, err := s.getContainerCommand(helperContainerName)
+	if err != nil {
+		return api.Container{}, api.Container{}, err
+	}
 	helperContainer, err := s.buildContainer(containerBuildOpts{
 		name:     helperContainerName,
 		image:    s.getHelperImage(),
@@ -1909,25 +2219,74 @@ func (s *executor) createBuildAndHelperContainers() (api.Container, api.Containe
 			s.Config.Kubernetes.HelperContainerSecurityContext,
 			s.defaultCapDrop()...,
 		),
-		command: s.getBuildAndHelperContainersCommand(),
+		command: helperCmd,
 	})
 	if err != nil {
 		return api.Container{}, api.Container{}, fmt.Errorf("building helper container: %w", err)
 	}
 
+	if s.shouldUseStartupProbe() {
+		buildContainer.StartupProbe = s.buildContainerStartupProbe()
+	}
+
 	return buildContainer, helperContainer, nil
 }
 
-func (s *executor) getBuildAndHelperContainersCommand() []string {
+func (s *executor) buildContainerStartupProbe() *api.Probe {
+	var notUpLog = "gitlab-runner shell not up yet"
+	var startupProbeFile = s.getStartupProbeFile()
+	var probeCommand []string
+
+	switch shell := s.Shell().Shell; shell {
+	case shells.SNPwsh, shells.SNPowershell:
+		probeCommand = []string{
+			shell, "-CommandWithArgs", "if (-Not (Test-Path $args[0] -PathType Leaf)) { $args[1] ; exit 1 }", startupProbeFile, notUpLog,
+		}
+	default:
+		probeCommand = []string{
+			shell, "-c", `test -e "$1" || { echo -n "$2"; exit 1; }`, "--", startupProbeFile, notUpLog,
+		}
+	}
+
+	pollInterval := s.Config.Kubernetes.GetPollInterval()
+	pollAttempts := s.Config.Kubernetes.GetPollAttempts()
+
+	return &api.Probe{
+		ProbeHandler: api.ProbeHandler{
+			Exec: &api.ExecAction{Command: probeCommand},
+		},
+		SuccessThreshold:    1,
+		InitialDelaySeconds: 1,
+		PeriodSeconds:       int32(pollInterval),
+		FailureThreshold:    int32(pollAttempts),
+	}
+}
+
+func (s *executor) getStartupProbeFile() string {
+	return filepath.Join(s.RootDir(), shells.StartupProbeFile)
+}
+
+func (s *executor) getContainerCommand(containerName string) ([]string, error) {
+	command := s.BuildShell.DockerCommand
+
+	if s.shouldUseStartupProbe() && containerName == buildContainerName {
+		shell, err := s.retrieveShell()
+		if err != nil {
+			return nil, fmt.Errorf("retrieving shell: %w", err)
+		}
+
+		return shell.GetEntrypointCommand(*s.Shell(), s.getStartupProbeFile()), nil
+	}
+
 	if !s.Build.IsFeatureFlagOn(featureflags.UseDumbInitWithKubernetesExecutor) {
-		return s.BuildShell.DockerCommand
+		return command, nil
 	}
 
 	switch s.Shell().Shell {
 	case shells.SNPowershell:
-		return s.BuildShell.DockerCommand
+		return command, nil
 	default:
-		return append([]string{fmt.Sprintf("%s/dumb-init", s.scriptsDir()), "--"}, s.BuildShell.DockerCommand...)
+		return append([]string{fmt.Sprintf("%s/dumb-init", s.scriptsDir()), "--"}, command...), nil
 	}
 }
 
@@ -1996,7 +2355,8 @@ func (s *executor) setOwnerReferencesForResources(ctx context.Context, ownerRefe
 		return nil
 	}
 
-	kubeRequest := newRetryableKubeAPICallWithValue(func() (*api.Secret, error) {
+	var err error
+	s.credentials, err = retry.WithValueFn(s, func() (*api.Secret, error) {
 		credentials := s.credentials.DeepCopy()
 		credentials.SetOwnerReferences(ownerReferences)
 
@@ -2004,9 +2364,8 @@ func (s *executor) setOwnerReferencesForResources(ctx context.Context, ownerRefe
 		return s.kubeClient.CoreV1().
 			Secrets(s.configurationOverwrites.namespace).
 			Update(ctx, credentials, metav1.UpdateOptions{})
-	})
-	var err error
-	s.credentials, err = kubeRequest.RunValue()
+	}).Run()
+
 	return err
 }
 
@@ -2065,27 +2424,23 @@ func (s *executor) serviceAccountExists() func(context.Context, string) bool {
 			return true
 		}
 
-		kubeRequest := newRetryableKubeAPICall(func() error {
+		return retry.WithFn(s, func() error {
 			// kubeAPI: serviceAccounts, get
 			_, err := s.kubeClient.CoreV1().
 				ServiceAccounts(s.configurationOverwrites.namespace).Get(ctx, saName, metav1.GetOptions{})
 			return err
-		})
-
-		return kubeRequest.Run() == nil
+		}).Run() == nil
 	}
 }
 
 func (s *executor) secretExists() func(context.Context, string) bool {
 	return func(ctx context.Context, secretName string) bool {
-		kubeRequest := newRetryableKubeAPICall(func() error {
+		return retry.WithFn(s, func() error {
 			// kubeAPI: secrets, get
 			_, err := s.kubeClient.CoreV1().
 				Secrets(s.configurationOverwrites.namespace).Get(ctx, secretName, metav1.GetOptions{})
 			return err
-		})
-
-		return kubeRequest.Run() == nil
+		}).Run() == nil
 	}
 }
 
@@ -2098,7 +2453,7 @@ func (s *executor) getDNSPolicy() api.DNSPolicy {
 }
 
 func (s *executor) getHelperImage() string {
-	if len(s.Config.Kubernetes.HelperImage) > 0 {
+	if s.Config.Kubernetes.HelperImage != "" {
 		return s.ExpandValue(s.Config.Kubernetes.HelperImage)
 	}
 
@@ -2180,11 +2535,11 @@ func (s *executor) createKubernetesService(
 ) {
 	defer wg.Done()
 
-	kubeRequest := newRetryableKubeAPICallWithValue(func() (*api.Service, error) {
-		return s.requestServiceCreation(ctx, service, s.pod.Namespace)
-	})
 	var err error
-	service, err = kubeRequest.RunValue()
+	service, err = retry.WithValueFn(s, func() (*api.Service, error) {
+		return s.requestServiceCreation(ctx, service, s.pod.Namespace)
+	}).Run()
+
 	if err == nil {
 		// Updating the internal service name reference and activating the proxy
 		proxySettings.ServiceName = service.Name
@@ -2217,7 +2572,7 @@ func (s *executor) requestServiceCreation(
 	return srv, err
 }
 
-func (s *executor) watchPodStatus(ctx context.Context) <-chan error {
+func (s *executor) watchPodStatus(ctx context.Context, extendedStatusFunc checkExtendedPodStatusFunc) <-chan error {
 	// Buffer of 1 in case the context is cancelled while the timer tick case is being executed
 	// and the consumer is no longer reading from the channel while we try to write to it
 	ch := make(chan error, 1)
@@ -2233,7 +2588,7 @@ func (s *executor) watchPodStatus(ctx context.Context) <-chan error {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				err := s.checkPodStatus(ctx)
+				err := s.checkPodStatus(ctx, extendedStatusFunc)
 				if err != nil {
 					ch <- err
 					return
@@ -2245,14 +2600,29 @@ func (s *executor) watchPodStatus(ctx context.Context) <-chan error {
 	return ch
 }
 
-func (s *executor) checkPodStatus(ctx context.Context) error {
-	kubeRequest := newRetryableKubeAPICallWithValue(func() (*api.Pod, error) {
+type checkExtendedPodStatusFunc func(context.Context, *api.Pod) error
+
+func checkExtendedPodStatusNoOp(_ context.Context, _ *api.Pod) error { return nil }
+
+func checkServiceStatus(ctx context.Context, pod *api.Pod) error {
+	for _, containerStatus := range pod.Status.ContainerStatuses {
+		if containerStatus.State.Terminated != nil &&
+			containerStatus.State.Terminated.Reason == "Error" {
+			return &podServiceError{
+				serviceName: containerStatus.Name,
+				exitCode:    int(containerStatus.State.Terminated.ExitCode),
+			}
+		}
+	}
+	return nil
+}
+
+func (s *executor) checkPodStatus(ctx context.Context, extendedStatusCheck checkExtendedPodStatusFunc) error {
+	pod, err := retry.WithValueFn(s, func() (*api.Pod, error) {
 		// kubeAPI: pods, get
 		return s.kubeClient.CoreV1().
 			Pods(s.pod.Namespace).Get(ctx, s.pod.Name, metav1.GetOptions{})
-	})
-
-	pod, err := kubeRequest.RunValue()
+	}).Run()
 	if IsKubernetesPodNotFoundError(err) {
 		return err
 	}
@@ -2270,7 +2640,7 @@ func (s *executor) checkPodStatus(ctx context.Context) error {
 		}
 	}
 
-	return nil
+	return extendedStatusCheck(ctx, pod)
 }
 
 func (s *executor) runInContainer(
@@ -2296,7 +2666,7 @@ func (s *executor) runInContainer(
 			Context: ctx,
 		}
 
-		kubeRequest := newRetryableKubeAPICall(func() error {
+		kubeRequest := retry.WithFn(s, func() error {
 			err := attach.Run()
 			s.BuildLogger.Debugln(fmt.Sprintf("Trying to execute stage %v, got error %v", stage, err))
 			return s.checkScriptExecution(stage, err)
@@ -2326,21 +2696,24 @@ func (s *executor) runInContainerWithExec(
 	name string,
 	command []string,
 	script string,
+	stdout, stderr io.WriteCloser,
 ) <-chan error {
 	errCh := make(chan error, 1)
 	go func() {
 		defer close(errCh)
 
-		var out io.Writer = s.BuildLogger.Stderr()
-		if s.Build.IsFeatureFlagOn(featureflags.PrintPodEvents) {
-			out = io.Discard
+		var out io.WriteCloser = buildlogger.NewNopCloser(io.Discard)
+		if !s.Build.IsFeatureFlagOn(featureflags.PrintPodEvents) {
+			out = s.BuildLogger.Stream(buildlogger.StreamExecutorLevel, buildlogger.Stderr)
 		}
+		defer out.Close()
 
 		status, err := waitForPodRunning(ctx, s.kubeClient, s.pod, out, s.Config.Kubernetes)
 		if err != nil {
 			errCh <- err
 			return
 		}
+		out.Close()
 
 		if status != api.PodRunning {
 			errCh <- fmt.Errorf("pod failed to enter running state: %s", status)
@@ -2353,8 +2726,8 @@ func (s *executor) runInContainerWithExec(
 			ContainerName: name,
 			Command:       command,
 			In:            strings.NewReader(script),
-			Out:           s.BuildLogger.Stdout(),
-			Err:           s.BuildLogger.Stderr(),
+			Out:           stdout,
+			Err:           stderr,
 			Stdin:         true,
 			Config:        s.kubeConfig,
 			KubeClient:    s.kubeClient,
@@ -2363,10 +2736,7 @@ func (s *executor) runInContainerWithExec(
 			Context: ctx,
 		}
 
-		kubeRequest := newRetryableKubeAPICallWithValue(func() (any, error) {
-			return nil, exec.Run()
-		})
-		errCh <- kubeRequest.Run()
+		errCh <- retry.WithFn(s, exec.Run).Run()
 	}()
 
 	return errCh
@@ -2385,7 +2755,9 @@ func (s *executor) checkScriptExecution(stage common.BuildStage, err error) erro
 	// the log file and the log processor moves things forward.
 
 	// Non-network errors don't concern this function
-	if !isNetworkError(err) {
+	if slices.ContainsFunc(retryNetworkErrorsGroup, func(v string) bool {
+		return err != nil && strings.Contains(err.Error(), v)
+	}) {
 		return err
 	}
 
@@ -2410,6 +2782,20 @@ func (s *executor) prepareOverwrites(variables common.JobVariables) error {
 	}
 
 	s.configurationOverwrites = values
+	return nil
+}
+
+func (s *executor) prepareServiceOverwrites(services common.Services) error {
+	for index, service := range services {
+		if err := s.configurationOverwrites.evaluateExplicitServiceResourceOverwrite(
+			s.Config.Kubernetes,
+			fmt.Sprintf("%s%d", serviceContainerPrefix, index),
+			service.Variables,
+			s.BuildLogger,
+		); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -2464,15 +2850,16 @@ func (s *executor) getServiceVariables(serviceDefinition common.Image) common.Jo
 
 // checkDefaults Defines the configuration for the Pod on Kubernetes
 func (s *executor) checkDefaults() error {
-	k8sConfigImageName := s.ExpandValue(s.Config.Kubernetes.Image)
 	if s.options.Image.Name == "" {
+		k8sConfigImageName := s.ExpandValue(s.Config.Kubernetes.Image)
 		if k8sConfigImageName == "" {
 			return fmt.Errorf("no image specified and no default set in config")
 		}
+		s.options.Image.Name = k8sConfigImageName
+	}
 
-		s.options.Image = common.Image{
-			Name: k8sConfigImageName,
-		}
+	if s.Config.Kubernetes.NamespacePerJob {
+		s.configurationOverwrites.namespace = fmt.Sprintf("ci-job-%d", s.Build.ID)
 	}
 
 	if s.configurationOverwrites.namespace == "" {
@@ -2487,12 +2874,10 @@ func (s *executor) checkDefaults() error {
 	return nil
 }
 
-// captureContainersLogs initiates capturing logs for the specified kubernetes
-// managed containers to a desired additional sink. The sink can be any
-// io.Writer. Currently the sink is the jobs main trace, which is wrapped in an
-// inlineServiceLogWriter instance to add additional context to logs. In the
-// future this could be separate file.
-func (s *executor) captureContainersLogs(ctx context.Context, containers []api.Container) {
+// captureServiceContainersLogs initiates capturing logs for the services containers to a desired additional sink. The
+// sink can be any io.Writer. Currently the sink is the jobs main trace, which is wrapped in an inlineServiceLogWriter
+// instance to add additional context to logs. In the future this could be separate file.
+func (s *executor) captureServiceContainersLogs(ctx context.Context, containers []api.Container) {
 	if !s.Build.IsCIDebugServiceEnabled() {
 		return
 	}
@@ -2503,18 +2888,20 @@ func (s *executor) captureContainersLogs(ctx context.Context, containers []api.C
 				continue
 			}
 
-			logger := s.BuildLogger.StreamID(buildlogger.StreamStartingServiceLevel)
+			logger := s.BuildLogger.Stream(buildlogger.StreamStartingServiceLevel, buildlogger.Stdout)
+			defer logger.Close()
 
 			aliases := append([]string{strings.Split(container.Image, ":")[0]}, service.Aliases()...)
-			sink := service_helpers.NewInlineServiceLogWriter(strings.Join(aliases, "-"), logger.Stdout())
+			sink := service_helpers.NewInlineServiceLogWriter(strings.Join(aliases, "-"), logger)
 			if err := s.captureContainerLogs(ctx, container.Name, sink); err != nil {
 				s.BuildLogger.Warningln(err.Error())
 			}
+			logger.Close()
 		}
 	}
 }
 
-// captureContainerLogs tails (i.e. reads) logs emitted to stdout or stdin from
+// captureContainerLogs tails (i.e. reads) logs emitted to stdout or stderr from
 // processes in the specified kubernetes managed container, and redirects them
 // to the specified sink, which can be any io.Writer (e.g. this process's
 // stdout, a file, a log aggregator). The logs are streamed as they are emitted,
@@ -2527,15 +2914,14 @@ func (s *executor) captureContainerLogs(ctx context.Context, containerName strin
 		Follow:     true,
 		Timestamps: true,
 	}
-
-	kubeRequest := newRetryableKubeAPICallWithValue(func() (io.ReadCloser, error) {
-		//nolint:gocritic
-		// kubeAPI: pods/logs, get, list, FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY=false
-		return s.kubeClient.CoreV1().
-			Pods(s.pod.Namespace).GetLogs(s.pod.Name, &podLogOpts).Stream(ctx)
-	})
-
-	podLogs, err := kubeRequest.RunValue()
+	podLogs, err := retry.WithValueFn(s, func() (io.ReadCloser, error) {
+		err := waitForRunningContainer(ctx, s.kubeClient, s.Config.Kubernetes.GetPollTimeout(), s.pod.Namespace, s.pod.Name, containerName)
+		if err != nil {
+			return nil, err
+		}
+		// kubeAPI: pods/log, get, list, FF_KUBERNETES_HONOR_ENTRYPOINT=true,FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY=false
+		return s.kubeClient.CoreV1().Pods(s.pod.Namespace).GetLogs(s.pod.Name, &podLogOpts).Stream(ctx)
+	}).Run()
 	if err != nil {
 		return fmt.Errorf("failed to open log stream for container %s: %w", containerName, err)
 	}
@@ -2591,12 +2977,82 @@ func IsKubernetesPodNotFoundError(err error) bool {
 		statusErr.ErrStatus.Details.Kind == "pods"
 }
 
+func IsKubernetesPodFailedError(err error) bool {
+	var podPhaseErr *podPhaseError
+	return errors.As(err, &podPhaseErr) &&
+		podPhaseErr.phase == api.PodFailed
+}
+
+// Use 'gitlab-runner check-health' to wait until any/all configured services are healthy.
+func (s *executor) waitForServices(ctx context.Context) error {
+	portArgs := ""
+	for _, service := range s.options.Services {
+		port := service.Variables.Get("HEALTHCHECK_TCP_PORT")
+		if port == "" {
+			continue
+		}
+		portArgs += fmt.Sprintf("--port '%s' ", port)
+	}
+	if portArgs == "" {
+		return nil
+	}
+	command := "gitlab-runner-helper health-check " + portArgs
+
+	var err error
+	if s.Build.IsFeatureFlagOn(featureflags.UseLegacyKubernetesExecutionStrategy) {
+		err = s.setupPodLegacy(ctx)
+	} else {
+		err = s.ensurePodsConfigured(ctx)
+	}
+	if err != nil {
+		return err
+	}
+
+	podStatusCh := s.watchPodStatus(ctx, checkServiceStatus)
+
+	stdout, stderr := s.getExecutorIoWriters()
+	defer stdout.Close()
+	defer stderr.Close()
+
+	select {
+	case err := <-s.runInContainerWithExec(ctx, helperContainerName, s.BuildShell.DockerCommand, command, stdout, stderr):
+		s.BuildLogger.Debugln(fmt.Sprintf("Container helper exited with error: %v", err))
+		var exitError exec.CodeExitError
+		if err != nil && errors.As(err, &exitError) {
+			return &common.BuildError{Inner: err, ExitCode: exitError.ExitStatus()}
+		}
+	case err := <-podStatusCh:
+		s.BuildLogger.Println("Health check aborted due to error: ", err.Error())
+		return err
+
+	case <-ctx.Done():
+		return fmt.Errorf("health check aborted")
+	}
+
+	return nil
+}
+
+func (s *executor) getExecutorIoWriters() (io.WriteCloser, io.WriteCloser) {
+	return s.BuildLogger.Stream(buildlogger.StreamWorkLevel, buildlogger.Stdout),
+		s.BuildLogger.Stream(buildlogger.StreamWorkLevel, buildlogger.Stderr)
+}
+
 func newExecutor() *executor {
 	e := &executor{
 		AbstractExecutor: executors.AbstractExecutor{
 			ExecutorOptions: executorOptions,
+			Config: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{},
+				},
+			},
 		},
 		remoteProcessTerminated: make(chan shells.StageCommandStatus),
+		newKubeClient: func(config *restclient.Config) (kubernetes.Interface, error) {
+			return kubernetes.NewForConfig(config)
+		},
+		getKubeConfig:        getKubeClientConfig,
+		windowsKernelVersion: os_helpers.LocalKernelVersion,
 	}
 
 	e.newLogProcessor = func() logProcessor {

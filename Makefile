@@ -19,8 +19,10 @@ BUILD_ARCHS ?= -arch '386' -arch 'arm' -arch 'amd64' -arch 'arm64' -arch 's390x'
 BUILD_PLATFORMS ?= -osarch 'darwin/amd64' -osarch 'darwin/arm64' -os 'linux' -os 'freebsd' -os 'windows' ${BUILD_ARCHS}
 S3_UPLOAD_PATH ?= main
 
+ifeq ($(shell mage >/dev/null 2>&1; echo $$?), 0)
 DEB_ARCHS := $(shell mage package:archs deb)
 RPM_ARCHS := $(shell mage package:archs rpm)
+endif
 
 PKG = gitlab.com/gitlab-org/$(PACKAGE_NAME)
 COMMON_PACKAGE_NAMESPACE = $(PKG)/common
@@ -43,13 +45,13 @@ GOCOVER_COBERTURA = gocover-cobertura
 
 GOX = gox
 
-MOCKERY_VERSION ?= 2.28.2
+MOCKERY_VERSION ?= 2.43.0
 MOCKERY = mockery
 
 SPLITIC = splitic
 MAGE = mage
 
-GOLANGLINT_VERSION ?= v1.53.2
+GOLANGLINT_VERSION ?= v1.58.0
 GOLANGLINT ?= .tmp/golangci-lint$(GOLANGLINT_VERSION)
 GOLANGLINT_GOARGS ?= .tmp/goargs.so
 
@@ -124,25 +126,32 @@ lint-docs:
 .PHONY: test
 test: helper-dockerarchive-host development_setup simple-test
 
+.PHONY: test-compile
+test-compile:
+	go test -count=1 --tags=integration,kubernetes -run=nope ./...
+	go test -count=1 -run=nope ./...
+
 simple-test: TEST_PKG ?= $(shell go list ./...)
 simple-test:
 	# use env -i to clear parent environment variables for go test
 	go test $(TEST_PKG) $(TESTFLAGS) -ldflags "$(GO_LDFLAGS)"
 
-git1.8-test: $(SPLITIC)
-	splitic test -env-passthrough ./scripts/envs/allowlist_common.env -env-passthrough ./scripts/envs/allowlist_unix.env \
-		gitlab.com/gitlab-org/gitlab-runner/executors/shell gitlab.com/gitlab-org/gitlab-runner/shells \
-		-- -ldflags "$(GO_LDFLAGS)"
+mage-test:
+	go test -ldflags "$(GO_LDFLAGS)" -v ./magefiles/...
 
 cobertura_report: $(GOCOVER_COBERTURA) $(SPLITIC)
 	mkdir -p out/cobertura
 	mkdir -p out/coverage
-	$(SPLITIC) cover-merge $(wildcard .splitic/cover_*.profile) > out/coverage/coverprofile.regular.source.txt
-	$(GOCOVER_COBERTURA) < out/coverage/coverprofile.regular.source.txt > out/cobertura/cobertura-coverage-raw.xml
+	$(SPLITIC) cover-merge $(wildcard .splitic/cover_?.profile) > out/coverage/coverprofile.regular.source.txt
+	$(SPLITIC) cover-merge $(wildcard .splitic/cover_windows_?.profile) > out/coverage/coverprofile_windows.regular.source.txt
+	GOOS=linux $(GOCOVER_COBERTURA) < out/coverage/coverprofile.regular.source.txt > out/cobertura/cobertura-coverage-raw.xml
+	GOOS=windows $(GOCOVER_COBERTURA) < out/coverage/coverprofile_windows.regular.source.txt > out/cobertura/cobertura-coverage-windows-raw.xml
 	@ # NOTE: Remove package paths.
 	@ # See https://gitlab.com/gitlab-org/gitlab/-/issues/217664
 	sed 's;filename=\"gitlab.com/gitlab-org/gitlab-runner/;filename=\";g' out/cobertura/cobertura-coverage-raw.xml > \
 	  out/cobertura/cobertura-coverage.xml
+	sed 's;filename=\"gitlab.com/gitlab-org/gitlab-runner/;filename=\";g' out/cobertura/cobertura-coverage-windows-raw.xml > \
+	  out/cobertura/cobertura-windows-coverage.xml
 
 export_test_env:
 	@echo "export GO_LDFLAGS='$(GO_LDFLAGS)'"
@@ -168,7 +177,10 @@ check_mocks: mocks
 		!(git ls-files -o | grep 'mock_') && \
 		echo "Mocks up-to-date!"
 
-check_magefiles: $(shell mage generate)
+generate_magefiles:
+	$(shell mage generate)
+
+check_magefiles: generate_magefiles
 	# Checking the differences
 	@git --no-pager diff --compact-summary --exit-code -- ./magefiles \
 		$(shell git ls-files | grep '^magefiles/') && \
@@ -318,6 +330,9 @@ check_modules:
 	@go mod tidy
 	@git diff go.sum > /tmp/gosum-$${CI_JOB_ID}-after
 	@diff -U0 /tmp/gosum-$${CI_JOB_ID}-before /tmp/gosum-$${CI_JOB_ID}-after
+
+	# check dependency resolution
+	@go list -m all >/dev/null
 
 # development tools
 $(GOCOVER_COBERTURA):

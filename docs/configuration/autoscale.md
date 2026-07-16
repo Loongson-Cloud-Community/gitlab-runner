@@ -4,9 +4,19 @@ group: Runner
 info: To determine the technical writer assigned to the Stage/Group associated with this page, see https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
 ---
 
-# Docker Machine Executor autoscale configuration **(FREE ALL)**
+# Docker Machine Executor autoscale configuration
 
-> The autoscale feature was introduced in GitLab Runner 1.1.0.
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** GitLab.com, Self-managed
+
+> - The autoscale feature was introduced in GitLab Runner 1.1.0.
+
+NOTE:
+The Docker Machine executor was deprecated in GitLab 17.5.
+If you're using the Docker Machine executor on Amazon Web Services (AWS) EC2,
+Microsoft Azure Compute, or Google Compute Engine (GCE), migrate to the
+[GitLab Runner Autoscaler](../runner_autoscale/index.md).
 
 Autoscale provides the ability to use resources in a more elastic and
 dynamic way.
@@ -21,6 +31,8 @@ Docker has deprecated Docker Machine, the underlying technology used to autoscal
 runners on public cloud virtual machines. You can read the issue discussing the
 [strategy in response to the deprecation of Docker Machine](https://gitlab.com/gitlab-org/gitlab/-/issues/341856)
 for more details.
+
+Docker Machine autoscaler creates one container per VM, regardless of the `limit` and `concurrent` configuration.
 
 ## Overview
 
@@ -340,7 +352,7 @@ In the worst case scenario, you can't have 10 idle machines, but only 5, because
 
 ## The `IdleScaleFactor` strategy
 
-> Introduced as experimental feature in [GitLab Runner 14.6](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/3179).
+> - Introduced as experimental feature in [GitLab Runner 14.6](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/3179).
 
 The `IdleCount` parameter defines a static number of _Idle_ machines that runner should sustain.
 The value you assign depends on your use case.
@@ -405,9 +417,7 @@ If the number of _Idle_ machines goes down to 0, the desired number of _Idle_ ma
 however, is less than the defined `IdleCountMin` setting, so Runner will slowly start removing the _Idle_ VMs
 until 10 remain. After that point, scaling down stops and Runner keeps 10 machines in _Idle_ state.
 
-## Autoscaling periods configuration
-
-> Introduced in [GitLab Runner 13.0](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/5069).
+## Configure autoscaling periods
 
 Autoscaling can be configured to have different values depending on the time period.
 Organizations might have regular times when spikes of jobs are being executed,
@@ -459,50 +469,6 @@ default can be stated as `Timezone = "Local"` explicitly.
 
 More information about the syntax of `[[runner.machine.autoscaling]]` sections can be found
 in [GitLab Runner - Advanced Configuration - The `[runners.machine]` section](advanced-configuration.md#the-runnersmachine-section).
-
-## Off Peak time mode configuration (Deprecated)
-
-> This setting is deprecated and was removed in GitLab Runner 14.0.
-
-Autoscale **can no longer be configured** with _Off Peak_ time mode periods. Convert it into autoscaling periods instead.
-
-**Converting an Off Peak configuration into an autoscaling one**
-
-To convert an Off Peak Configuration into an autoscaling one, create a `[[runners.machine.autoscaling]]` section and populate it as follows:
-
-- `Periods` field takes the value from `OffpeakPeriods`
-- `IdleCount` field takes the value from `OffpeakIdleCount`
-- `IdleTime` field takes the value from `OffpeakIdleTime`
-- `Timezone` field takes the value from `OffpeakTimezone`
-
-As an example, consider the conversion of the following **Offpeak configuration**:
-
-```toml
-[runners.machine]
-  MachineName = "auto-scale-%s"
-  MachineDriver = "google"
-  IdleCount = 10
-  IdleTime = 1800
-  OffPeakPeriods = ["* * 9-17 * * mon-fri *"]
-  OffPeakIdleCount = 50
-  OffPeakIdleTime = 3600
-  OffPeakTimezone = "UTC"
-```
-
-The conversion results in:
-
-```toml
-[runners.machine]
-  MachineName = "auto-scale-%s"
-  MachineDriver = "google"
-  IdleCount = 10
-  IdleTime = 1800
-  [[runners.machine.autoscaling]]
-    Periods = ["* * 9-17 * * mon-fri *"]
-    IdleCount = 50
-    IdleTime = 3600
-    Timezone = "UTC"
-```
 
 ## Distributed runners caching
 

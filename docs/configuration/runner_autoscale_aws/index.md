@@ -4,7 +4,11 @@ group: Runner
 info: To determine the technical writer assigned to the Stage/Group associated with this page, see https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
 ---
 
-# Autoscaling GitLab Runner on AWS EC2 **(FREE ALL)**
+# Autoscaling GitLab Runner on AWS EC2
+
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** GitLab.com, Self-managed
 
 One of the biggest advantages of GitLab Runner is its ability to automatically
 spin up and down VMs to make sure your builds get processed immediately. It's a
@@ -62,7 +66,7 @@ you can disable console login for that user. Keep the tab open or copy paste the
 security credentials in an editor as we'll use them later during the
 [GitLab Runner configuration](#the-runnersmachine-section).
 
-You can also create an [EC2 instance profile](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_use_switch-role-ec2_instance-profiles.html) with the required `AmazonEC2FullAccess` and `AmazonS3FullAccess` policies. 
+You can also create an [EC2 instance profile](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_use_switch-role-ec2_instance-profiles.html) with the required `AmazonEC2FullAccess` and `AmazonS3FullAccess` policies.
 
 To provision new EC2 instances for the jobs' execution, attach this instance profile to the runner manager EC2 instance. If the runner machine is using an instance profile, include the `iam:PassRole` action in the instance profile of the runner manager.
 
@@ -230,7 +234,7 @@ We will focus on the AWS machine options, for the rest of the settings read
 about the:
 
 - [Autoscaling algorithm and the parameters it's based on](../autoscale.md#autoscaling-algorithm-and-parameters) - depends on the needs of your organization
-- [Autoscaling periods](../autoscale.md#autoscaling-periods-configuration) - useful when there are regular time periods in your organization when no work is done, for example weekends
+- [Autoscaling periods](../autoscale.md#configure-autoscaling-periods) - useful when there are regular time periods in your organization when no work is done, for example weekends
 
 Here's an example of the `runners.machine` section:
 
@@ -277,9 +281,9 @@ under `MachineOptions`. Below you can see the most common ones.
 | `amazonec2-access-key=XXXX` | The AWS access key of the user that has permissions to create EC2 instances, see [AWS credentials](#aws-credentials). |
 | `amazonec2-secret-key=XXXX` | The AWS secret key of the user that has permissions to create EC2 instances, see [AWS credentials](#aws-credentials). |
 | `amazonec2-region=eu-central-1` | The region to use when launching the instance. You can omit this entirely and the default `us-east-1` will be used. |
-| `amazonec2-vpc-id=vpc-xxxxx` | Your [VPC ID](https://github.com/docker/docs/blob/173d3c65f8e7df2a8c0323594419c18086fc3a30/machine/drivers/aws.md#vpc-id) to launch the instance in. |
+| `amazonec2-vpc-id=vpc-xxxxx` | Your [VPC ID](https://gitlab.com/gitlab-org/ci-cd/docker-machine/-/blob/main/docs/drivers/aws.md#vpc-id) to launch the instance in. |
 | `amazonec2-subnet-id=subnet-xxxx` | The AWS VPC subnet ID. |
-| `amazonec2-zone=x` | If not specified, the [availability zone is `a`](https://github.com/docker/docs/blob/173d3c65f8e7df2a8c0323594419c18086fc3a30/machine/drivers/aws.md#environment-variables-and-default-values), it needs to be set to the same availability zone as the specified subnet, for example when the zone is `eu-west-1b` it has to be `amazonec2-zone=b` |
+| `amazonec2-zone=x` | If not specified, the [availability zone is `a`](https://gitlab.com/gitlab-org/ci-cd/docker-machine/-/blob/main/docs/drivers/aws.md#environment-variables-and-default-values), it needs to be set to the same availability zone as the specified subnet, for example when the zone is `eu-west-1b` it has to be `amazonec2-zone=b` |
 | `amazonec2-use-private-address=true` | Use the private IP address of Docker Machines, but still create a public IP address. Useful to keep the traffic internal and avoid extra costs.|
 | `amazonec2-tags=runner-manager-name,gitlab-aws-autoscaler,gitlab,true,gitlab-runner-autoscale,true` | AWS extra tag key-value pairs, useful to identify the instances on the AWS console. The "Name" [tag](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/Using_Tags.html) is set to the machine name by default. We set the "runner-manager-name" to match the runner name set in `[[runners]]`, so that we can filter all the EC2 instances created by a specific manager setup. |
 | `amazonec2-security-group=xxxx` | AWS VPC security group name, not the security group ID. See [AWS security groups](#aws-security-groups). |
@@ -296,17 +300,17 @@ under `MachineOptions`. Below you can see the most common ones.
 Notes:
 
 - Under `MachineOptions` you can add anything that the
-  AWS Docker Machine driver [supports](https://github.com/docker/docs/blob/173d3c65f8e7df2a8c0323594419c18086fc3a30/machine/drivers/aws.md#options). You are highly
+  [AWS Docker Machine driver supports](https://gitlab.com/gitlab-org/ci-cd/docker-machine/-/blob/main/docs/drivers/aws.md#options). You are highly
   encouraged to read Docker's docs as your infrastructure setup may warrant
   different options to be applied.
 - The child instances will use by default Ubuntu 16.04 unless you choose a
   different AMI ID by setting `amazonec2-ami`. Set only
-  [supported base operating systems for Docker Machine](https://github.com/docker/docs/blob/173d3c65f8e7df2a8c0323594419c18086fc3a30/machine/drivers/os-base.md).
+  [supported base operating systems for Docker Machine](https://gitlab.com/gitlab-org/ci-cd/docker-machine/-/blob/main/docs/drivers/os-base).
 - If you specify `amazonec2-private-address-only=true` as one of the machine
   options, your EC2 instance won't get assigned a public IP. This is ok if your
   VPC is configured correctly with an Internet Gateway (IGW) and routing is fine,
   but it’s something to consider if you've got a more complex configuration. Read
-  more about [VPC connectivity](https://gitlab.com/gitlab-org/ci-cd/docker-machine/-/blob/main/docs/drivers/aws.md#vpc-connectivity).
+  more in [Docker docs about VPC connectivity](https://gitlab.com/gitlab-org/ci-cd/docker-machine/-/blob/main/docs/drivers/aws.md#vpc-connectivity).
 
 [Other options](../advanced-configuration.md#the-runnersmachine-section)
 under `[runners.machine]` are also available.
@@ -434,7 +438,7 @@ and then AWS won't accept any more. Then once the Spot price is acceptable, you
 are locked out for a bit because the call amount limit is exceeded.
 
 If you encounter that case, you can use the following command in the runner manager
-machine to see the Docker Machines state:
+machine to see the Docker Machine's state:
 
 ```shell
 docker-machine ls -q --filter state=Error --format "{{.NAME}}"
@@ -448,8 +452,8 @@ in the upstream project. For more information, see issues
 [#2771](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/2771) and
 [#2772](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/2772).
 
-The GitLab fork does not support AWS EC2 fleets and their use with spot instances. 
-As an alternative, you can use the 
+The GitLab fork does not support AWS EC2 fleets and their use with spot instances.
+As an alternative, you can use the
 [Continuous Kernel Integration Project's downstream fork](https://gitlab.com/cki-project/mirror/docker-machine).
 
 ## Conclusion

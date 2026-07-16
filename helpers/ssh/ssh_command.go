@@ -10,15 +10,14 @@ import (
 	"strings"
 	"time"
 
+	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 type Client struct {
-	Config
+	common.SshConfig
 
-	Stdout         io.Writer
-	Stderr         io.Writer
 	ConnectRetries int
 
 	client *ssh.Client
@@ -27,6 +26,8 @@ type Client struct {
 type Command struct {
 	Command string
 	Stdin   string
+	Stdout  io.Writer
+	Stderr  io.Writer
 }
 
 type ExitError struct {
@@ -72,7 +73,7 @@ func (s *Client) getSSHAuthMethods() ([]ssh.AuthMethod, error) {
 	return methods, nil
 }
 
-func getHostKeyCallback(config Config) (ssh.HostKeyCallback, error) {
+func getHostKeyCallback(config common.SshConfig) (ssh.HostKeyCallback, error) {
 	if config.ShouldDisableStrictHostKeyChecking() {
 		return ssh.InsecureIgnoreHostKey(), nil
 	}
@@ -110,7 +111,7 @@ func (s *Client) Connect() error {
 		Auth: methods,
 	}
 
-	hostKeyCallback, err := getHostKeyCallback(s.Config)
+	hostKeyCallback, err := getHostKeyCallback(s.SshConfig)
 	if err != nil {
 		return fmt.Errorf("getting host key callback: %w", err)
 	}
@@ -137,22 +138,6 @@ func (s *Client) Connect() error {
 	return finalError
 }
 
-func (s *Client) Exec(cmd string) error {
-	if s.client == nil {
-		return errors.New("not connected")
-	}
-
-	session, err := s.client.NewSession()
-	if err != nil {
-		return err
-	}
-	session.Stdout = s.Stdout
-	session.Stderr = s.Stderr
-	err = session.Run(cmd)
-	_ = session.Close()
-	return err
-}
-
 func (s *Client) Run(ctx context.Context, cmd Command) error {
 	if s.client == nil {
 		return errors.New("not connected")
@@ -165,8 +150,8 @@ func (s *Client) Run(ctx context.Context, cmd Command) error {
 	defer func() { _ = session.Close() }()
 
 	session.Stdin = strings.NewReader(cmd.Stdin)
-	session.Stdout = s.Stdout
-	session.Stderr = s.Stderr
+	session.Stdout = cmd.Stdout
+	session.Stderr = cmd.Stderr
 	err = session.Start(cmd.Command)
 	if err != nil {
 		return err

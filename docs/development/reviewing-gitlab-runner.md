@@ -27,7 +27,7 @@ Getting back to the technical details...
 The GitLab Runner CI/CD pipeline helps us here and provides the coverage reports in HTML format, for tests
 executed in regular (`count`) and race (`atomic`) modes.
 
-We have two types of the reports: containing `.race` and `.regular` as part of the file name.
+We have two types of the reports: containing `.race` and `.regular` as part of the filename.
 The files are tracking output of `go test` command executed with coverage options. The `.race.` files
 contain sources and reports for tests started with `-race` flag, while the `.regular.` files are sources
 and reports for tests started without this option.
@@ -78,7 +78,7 @@ request description, discussion or diff that provide more context.
 As an example, look at <https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/1812> and compare:
 
 - `yml to yaml` - which is the original title and was added to changelog with our script,
-- `Fix values.yaml file name in documentation` - which is what I've updated it to in the changelog.
+- `Fix values.yaml filename in documentation` - which is what I've updated it to in the changelog.
 
 What will `yml to yaml` tell a GitLab Runner administrator if they review the changelog before updating
 to a newer version? Does it show the risks behind the update, the implemented behavior changes, a new
@@ -94,7 +94,7 @@ In the end, it's your responsibility to verify and update the title **before the
 We use labels assigned to merge requests to group changelog entries in different groups and define
 some special features of individual entries.
 
-For changelog generation we're using our own [Changelog generator](https://gitlab.com/gitlab-org/ci-cd/runner-tools/changelog-generator).
+For changelog generation we're using our own [Changelog generator](https://gitlab.com/gitlab-org/ci-cd/runner-tools/gitlab-changelog).
 The tool is using [a configuration file](https://gitlab.com/gitlab-org/gitlab-runner/blob/main/.gitlab/changelog.yml)
 that is committed to the GitLab Runner repository.
 
@@ -149,7 +149,7 @@ Having all of that in mind, please follow these few rules when merging the merge
   changelog.
 
 - Please also take a moment to read through
-  [Engineering metrics data classification](https://about.gitlab.com/handbook/engineering/metrics/#data-classification)
+  [Engineering metrics data classification](https://handbook.gitlab.com/handbook/engineering/metrics/#work-type-classification)
   page, which gives some guidance about when certain labels should be used.
 
 ## Summary

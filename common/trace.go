@@ -14,10 +14,6 @@ type Trace struct {
 	mutex      sync.Mutex
 }
 
-type masker interface {
-	SetMasked(MaskOptions)
-}
-
 const ExitCodeUnsupportedOptions = 3
 
 type JobFailureData struct {
@@ -35,20 +31,15 @@ func (s *Trace) Write(p []byte) (n int, err error) {
 	return s.Writer.Write(p)
 }
 
-func (s *Trace) SetMasked(opts MaskOptions) {
-	masker, ok := s.Writer.(masker)
-	if ok {
-		masker.SetMasked(opts)
-	}
-}
-
 func (s *Trace) SetDebugModeEnabled(_ bool) {
 }
 
-func (s *Trace) Success() {
+func (s *Trace) Success() error {
+	return nil
 }
 
-func (s *Trace) Fail(err error, failureData JobFailureData) {
+func (s *Trace) Fail(err error, failureData JobFailureData) error {
+	return nil
 }
 
 func (s *Trace) SetCancelFunc(cancelFunc context.CancelFunc) {

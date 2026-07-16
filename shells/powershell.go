@@ -96,15 +96,15 @@ func NewPsWriter(b *PowerShell, info common.ShellScriptInfo) *PsWriter {
 
 var encoder = unicode.UTF16(unicode.LittleEndian, unicode.IgnoreBOM).NewEncoder()
 
-func stdinCmdArgs(shell string) []string {
+func stdinCmdArgs(shell string, preCmds ...string) []string {
 	if shell == SNPwsh {
-		return pwshStdinCmdArgs(shell)
+		return pwshStdinCmdArgs(shell, preCmds...)
 	}
 
-	return powershellStdinCmdArgs(shell)
+	return powershellStdinCmdArgs(shell, preCmds...)
 }
 
-func pwshStdinCmdArgs(shell string) []string {
+func pwshStdinCmdArgs(shell string, preCmds ...string) []string {
 	// The stdin script we pass is always UTF-8 encoded, however, depending on
 	// how powershell is configured, it may not be expecting UTF-8.
 	//
@@ -124,41 +124,51 @@ func pwshStdinCmdArgs(shell string) []string {
 	// encoded initialization script should be kept small.
 	var sb strings.Builder
 
+	for _, preCmd := range preCmds {
+		sb.WriteString(preCmd + "\r\n")
+	}
 	sb.WriteString("$OutputEncoding = [console]::InputEncoding = [console]::OutputEncoding = New-Object System.Text.UTF8Encoding\r\n")
-	sb.WriteString(shell + " -Command -\r\n")
+	sb.WriteString(shell + " -NoProfile -NonInteractive -Command -\r\n")
+	sb.WriteString("if(!$?) { Exit &{if($LASTEXITCODE) {$LASTEXITCODE} else {1}} }")
 	encoded, _ := encoder.String(sb.String())
 
-	return []string{
-		"-NoProfile",
-		"-NoLogo",
-		"-InputFormat",
-		"text",
-		"-OutputFormat",
-		"text",
-		"-NonInteractive",
-		"-ExecutionPolicy",
-		"Bypass",
+	return append(
+		defaultPowershellFlags,
 		"-EncodedCommand",
 		base64.StdEncoding.EncodeToString([]byte(encoded)),
-	}
+	)
+}
+
+var defaultPowershellFlags = []string{
+	"-NoProfile",
+	"-NoLogo",
+	"-InputFormat",
+	"text",
+	"-OutputFormat",
+	"text",
+	"-NonInteractive",
+	"-ExecutionPolicy",
+	"Bypass",
 }
 
 // Avoid using -EncodedCommand due to the powershell progress stream leaking to
 // to the output: https://github.com/PowerShell/PowerShell/issues/5912.
-func powershellStdinCmdArgs(shell string) []string {
-	return []string{
-		"-NoProfile",
-		"-NoLogo",
-		"-InputFormat",
-		"text",
-		"-OutputFormat",
-		"text",
-		"-NonInteractive",
-		"-ExecutionPolicy",
-		"Bypass",
-		"-Command",
-		"-",
+func powershellStdinCmdArgs(shell string, preCmds ...string) []string {
+	script := "-"
+
+	if len(preCmds) > 0 {
+		script = ""
+		for _, preCmd := range preCmds {
+			script += preCmd + "; "
+		}
+		script += shell + " -NoProfile -Command -"
 	}
+
+	return append(
+		defaultPowershellFlags,
+		"-Command",
+		script,
+	)
 }
 
 func fileCmdArgs() []string {
@@ -169,8 +179,8 @@ func PwshJSONTerminationScript(shell string) string {
 	return fmt.Sprintf(pwshJSONTerminationScript, shell)
 }
 
-func PowershellDockerCmd(shell string) []string {
-	return append([]string{shell}, stdinCmdArgs(shell)...)
+func PowershellDockerCmd(shell string, preCmds ...string) []string {
+	return append([]string{shell}, stdinCmdArgs(shell, preCmds...)...)
 }
 
 func psReplaceSpecialChars(text string) string {
@@ -337,7 +347,7 @@ func (p *PsWriter) Variable(variable common.JobVariable) {
 func (p *PsWriter) SourceEnv(pathname string) {
 	p.MkDir(p.TemporaryPath)
 	pathname = p.resolvePath(pathname)
-	p.Linef("if(!(Test-Path %s)) { New-Item -Force %s | out-null }", pathname, pathname)
+	p.Linef("if(!(Test-Path %s)) { New-Item -ItemType file -Force %s | out-null }", pathname, pathname)
 	p.Linef("Try { Get-Content %s | ForEach { $k, $v = $_.split('='); Set-Content env:\\$k $v} } Catch {", pathname)
 	p.Indent()
 	p.Warningf("Unable to read env file: %s", pathname)
@@ -564,6 +574,52 @@ func (b *PowerShell) GetName() string {
 	return b.Shell
 }
 
+const powershellGitCredHelperScript = `function get{ echo "password=${env:CI_JOB_TOKEN}" } ; `
+
+// GetGitCredHelperCommand returns a command that can be used e.g. in a git config as a credential helper.
+//
+// This returns something like:
+//
+//	pwsh -NoProfile ... -Command ''function get { ... } ; ''
+//
+// as a single string.
+//
+// Note the double single-quotes: This is deliberate!
+// This command is used with the shellwriter's Command(...), which will quote the whole string in single-quotes. We want
+// this to be a single argument (to `git config`) and not split into multiple arguments. Now that we know that the
+// result will be single-quoted again, we need to escape any "inner" single-quotes, and we do so doubling them here.
+//
+// In the end, for a successful configuration, we need the content of the git config to look something like:
+//
+//	[credential."https://some.tld"]
+//		username = "some-user"
+//		helper = "!pwsh -NoProfile -NoLogo -InputFormat text -OutputFormat text -NonInteractive -ExecutionPolicy Bypass -Command 'function get{ echo \"password=${env:CI_JOB_TOKEN}\" } ; '"
+//
+// The resulting commandline runs the configured shell (pwsh/powershell) with the default args we use for other shell
+// invocations. It then runs the inner script as is, with any arguments from git "tagged on", e.g. ' get'; this is how
+// git passes in args.
+// We can't use -CommandWithArgs, because this is not supported by powershell, but pwsh only.
+// Thus, if git calls the helper with the 'get' arguments, that results in the get function to be called; if git calls
+// the helper with no argument, the whole command becomes a no-op.
+//
+// More docs about custom git cred helpers can be found at https://git-scm.com/docs/gitcredentials#_custom_helpers .
+func (b *PowerShell) GetGitCredHelperCommand() string {
+	return fmt.Sprintf(
+		"%s %s ''%s''",
+		b.GetName(),
+		strings.Join(append(defaultPowershellFlags, "-Command"), " "),
+		powershellGitCredHelperScript,
+	)
+}
+
+func (b *PowerShell) GetEntrypointCommand(_ common.ShellScriptInfo, probeFile string) []string {
+	preCmds := []string{}
+	if probeFile != "" {
+		preCmds = append(preCmds, fmt.Sprintf("Out-File -Force -FilePath '%s'", probeFile))
+	}
+	return PowershellDockerCmd(b.Shell, preCmds...)
+}
+
 func (b *PowerShell) GetConfiguration(info common.ShellScriptInfo) (*common.ShellConfiguration, error) {
 	script := &common.ShellConfiguration{
 		Command:       b.Shell,
@@ -693,7 +749,7 @@ func (b *PowerShell) ensurePrepareStageHostnameMessage(
 }
 
 func (b *PowerShell) IsDefault() bool {
-	return false
+	return runtime.GOOS == OSWindows
 }
 
 func init() {

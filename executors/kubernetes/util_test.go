@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -21,9 +22,12 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	runtimeserializer "k8s.io/apimachinery/pkg/runtime/serializer"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
+	testclient "k8s.io/client-go/kubernetes/fake"
 	restclient "k8s.io/client-go/rest"
 	"k8s.io/client-go/rest/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 )
@@ -214,13 +218,13 @@ func TestWaitForPodRunning(t *testing.T) {
 					}
 
 					if retries > 2 {
-						pod.Status.Phase = api.PodRunning
 						pod.Status.ContainerStatuses = []api.ContainerStatus{
 							{
 								Ready: true,
 							},
 						}
 					}
+
 					retries++
 					return &http.Response{
 						StatusCode: http.StatusOK,
@@ -559,4 +563,173 @@ func TestBuildVariables(t *testing.T) {
 
 	envVars := buildVariables(bv)
 	validate(t, envVars)
+}
+
+func TestGetContainerStatus(t *testing.T) {
+	const containerName = "some-container"
+
+	testCases := map[string]struct {
+		statuses []api.ContainerStatus
+		expectOK bool
+	}{
+		"no statuses": {},
+		"container has status": {
+			statuses: []api.ContainerStatus{
+				{Name: containerName},
+			},
+			expectOK: true,
+		},
+		"container has no status": {
+			statuses: []api.ContainerStatus{
+				{Name: "some-other-container"},
+			},
+		},
+	}
+
+	for tn, tc := range testCases {
+		t.Run(tn, func(t *testing.T) {
+			status, ok := getContainerStatus(tc.statuses, containerName)
+
+			if tc.expectOK {
+				assert.True(t, ok)
+				assert.NotEqual(t, api.ContainerStatus{}, status, "expected not to receive the zero-value")
+			} else {
+				assert.False(t, ok)
+			}
+		})
+	}
+}
+
+func TestWaitForRunningContainer(t *testing.T) {
+	const (
+		podName       = "some-pod"
+		podNamespace  = "some-namespace"
+		containerName = "some-container"
+	)
+	podTemplate := func() *api.Pod {
+		return &api.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      podName,
+				Namespace: podNamespace,
+			},
+			Status: api.PodStatus{
+				ContainerStatuses: []api.ContainerStatus{
+					{Name: containerName},
+				},
+			},
+		}
+	}
+	gvr := schema.GroupVersionResource{Version: "v1", Resource: "pods"}
+	ctx := context.TODO()
+
+	fakeKubeClient := testclient.NewSimpleClientset()
+	tracker := fakeKubeClient.Tracker()
+
+	// Channels to synchronize the test steps
+	watchAdded := make(chan struct{})
+	returned := make(chan struct{})
+
+	fakeKubeClient.PrependWatchReactor("pods", func(action k8stesting.Action) (handled bool, ret watch.Interface, err error) {
+		watchAction, ok := action.(k8stesting.WatchAction)
+		require.True(t, ok, "action is not a WatchAction, action: %+v", action)
+
+		assert.Equal(t, podNamespace, watchAction.GetNamespace())
+		assert.Equal(t, gvr, watchAction.GetResource())
+		assert.Equal(t, "metadata.name="+podName+",status.phase=Running", watchAction.GetWatchRestrictions().Fields.String())
+
+		watch, err := tracker.Watch(watchAction.GetResource(), watchAction.GetNamespace())
+		if err != nil {
+			return false, nil, err
+		}
+
+		// Start the process by signaling to add the pod
+		close(watchAdded)
+
+		return true, watch, nil
+	})
+
+	go func() {
+		err := waitForRunningContainer(ctx, fakeKubeClient, 0, podNamespace, podName, containerName)
+		assert.NoError(t, err, "expected no error from the container waiter")
+		close(returned)
+	}()
+
+	go func() {
+		<-watchAdded
+		err := tracker.Add(podTemplate())
+		require.NoError(t, err, "adding the pod to the tracker")
+
+		pod := podTemplate()
+		pod.Status.ContainerStatuses[0].State.Waiting = &api.ContainerStateWaiting{}
+		err = tracker.Update(gvr, pod, podNamespace)
+		require.NoError(t, err, "updating container to waiting")
+
+		pod.Status.ContainerStatuses[0].State.Running = &api.ContainerStateRunning{}
+		err = tracker.Update(gvr, pod, podNamespace)
+		require.NoError(t, err, "updating container to running")
+	}()
+
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		obj, err := tracker.Get(gvr, podNamespace, podName)
+		assert.NoError(t, err, "getting current pod state")
+		require.FailNowf(t, "container waiter did not return in time", "current object state: %+v", obj)
+	}
+}
+
+func TestIsRunning(t *testing.T) {
+	tests := map[string]struct {
+		statuses   []api.ContainerStatus
+		phase      api.PodPhase
+		containers []string
+		isRunning  bool
+	}{
+		"pod running no containers checked": {
+			statuses: []api.ContainerStatus{
+				{Name: buildContainerName, Ready: true},
+			},
+			phase:      api.PodRunning,
+			containers: nil,
+			isRunning:  true,
+		},
+		"pod running build container checked": {
+			statuses: []api.ContainerStatus{
+				{Name: buildContainerName, Ready: true},
+			},
+			phase:      api.PodRunning,
+			containers: []string{buildContainerName},
+			isRunning:  true,
+		},
+		"pod running build container not ready": {
+			statuses: []api.ContainerStatus{
+				{Name: buildContainerName, Ready: false},
+			},
+			phase:      api.PodRunning,
+			containers: []string{buildContainerName},
+			isRunning:  false,
+		},
+		"pod failed build container ready": {
+			statuses: []api.ContainerStatus{
+				{Name: buildContainerName, Ready: true},
+			},
+			phase:      api.PodFailed,
+			containers: []string{buildContainerName},
+			isRunning:  false,
+		},
+	}
+
+	for tn, tt := range tests {
+		t.Run(tn, func(t *testing.T) {
+			pod := &api.Pod{
+				Status: api.PodStatus{
+					Phase:             tt.phase,
+					ContainerStatuses: tt.statuses,
+				},
+			}
+
+			result, _ := isRunning(pod, tt.containers...)
+			assert.Equal(t, tt.isRunning, result)
+		})
+	}
 }

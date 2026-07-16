@@ -5,6 +5,7 @@ package kubernetes_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -54,6 +55,8 @@ type kubernetesNamespaceManagerAction int64
 const (
 	createNamespace kubernetesNamespaceManagerAction = iota
 	deleteNamespace
+	// counterServiceImage counts to 10 and exits
+	counterServiceImage = "registry.gitlab.com/gitlab-org/gitlab-runner/test/counter-service:v1"
 )
 
 type namespaceManager struct {
@@ -74,8 +77,10 @@ func newNamespaceManager(client *k8s.Clientset, action kubernetesNamespaceManage
 	}
 }
 
-func (n namespaceManager) Run() error {
+func (n namespaceManager) Run() (*v1.Namespace, error) {
 	var err error
+	var ns *v1.Namespace
+
 	ctx, cancel := context.WithTimeout(context.Background(), n.timeout)
 	defer cancel()
 
@@ -87,12 +92,12 @@ func (n namespaceManager) Run() error {
 				GenerateName: n.namespace,
 			},
 		}
-		_, err = n.client.CoreV1().Namespaces().Create(ctx, k8sNamespace, metav1.CreateOptions{})
+		ns, err = n.client.CoreV1().Namespaces().Create(ctx, k8sNamespace, metav1.CreateOptions{})
 	case deleteNamespace:
 		err = n.client.CoreV1().Namespaces().Delete(ctx, n.namespace, metav1.DeleteOptions{})
 	}
 
-	return err
+	return ns, err
 }
 
 func (n namespaceManager) ShouldRetry(tries int, err error) bool {
@@ -130,6 +135,7 @@ func TestRunIntegrationTestsWithFeatureFlag(t *testing.T) {
 		"testKubernetesBashFeatureFlag":                           testKubernetesBashFeatureFlag,
 		"testKubernetesContainerHookFeatureFlag":                  testKubernetesContainerHookFeatureFlag,
 		"testKubernetesGarbageCollection":                         testKubernetesGarbageCollection,
+		"testKubernetesNamespaceIsolation":                        testKubernetesNamespaceIsolation,
 		"testKubernetesPublicInternalVariables":                   testKubernetesPublicInternalVariables,
 		"testKubernetesWaitResources":                             testKubernetesWaitResources,
 		"testKubernetesLongLogsFeatureFlag":                       testKubernetesLongLogsFeatureFlag,
@@ -139,6 +145,9 @@ func TestRunIntegrationTestsWithFeatureFlag(t *testing.T) {
 		"testKubernetesFailingBuildForBashAndPwshFeatureFlag":     testKubernetesFailingBuildForBashAndPwshFeatureFlag,
 		"testKubernetesPodEvents":                                 testKubernetesPodEvents,
 		"testKubernetesDumbInitSuccessRun":                        testKubernetesDumbInitSuccessRun,
+		"testKubernetesDisableUmask":                              testKubernetesDisableUmask,
+		"testKubernetesNoAdditionalNewLines":                      testKubernetesNoAdditionalNewLines,
+		"testJobRunningAndPassingWhenServiceStops":                testJobRunningAndPassingWhenServiceStops,
 	}
 
 	featureFlags := []string{
@@ -179,8 +188,6 @@ func testKubernetesSuccessRunFeatureFlag(t *testing.T, featureFlagName string, f
 
 func testKubernetesPodEvents(t *testing.T, featureFlagName string, featureFlagValue bool) {
 	helpers.SkipIntegrationTests(t, "kubectl", "cluster-info")
-	// this test is known to fail spectacularly when run against minikube.
-	skipIfRunningAgainstMiniKube(t)
 
 	build := getTestBuild(t, common.GetRemoteSuccessfulBuild)
 	buildtest.SetBuildFeatureFlag(build, featureFlagName, featureFlagValue)
@@ -196,10 +203,9 @@ func testKubernetesPodEvents(t *testing.T, featureFlagName string, featureFlagVa
 	expectedLines := []string{
 		"Type     Reason      Message",
 		"Normal   Scheduled   Successfully assigned",
-		"Normal   Pulled   Container image",
 	}
 
-	if build.Variables.Get(featureflags.UseLegacyKubernetesExecutionStrategy) == "true" {
+	if build.Variables.Get(featureflags.UseLegacyKubernetesExecutionStrategy) == "false" {
 		expectedLines = append(
 			expectedLines,
 			"Normal   Created   Created container init-permissions",
@@ -209,17 +215,15 @@ func testKubernetesPodEvents(t *testing.T, featureFlagName string, featureFlagVa
 
 	expectedLines = append(
 		expectedLines,
-		"Normal   Pulling   Pulling image",
-		"Normal   Pulled   Successfully pulled image",
+		"Normal   Pulling   Pulling image|Normal   Pulled   Successfully pulled image|Normal   Pulled   Container image .* already present on machine",
 		"Normal   Created   Created container build",
 		"Normal   Started   Started container build",
-		"Normal   Pulled   Container image",
 		"Normal   Created   Created container helper",
 		"Normal   Started   Started container helper",
 	)
 
 	for _, l := range expectedLines {
-		assert.Contains(t, out, l)
+		assert.Regexp(t, regexp.MustCompile(fmt.Sprintf(`(?m)%s`, l)), out)
 	}
 }
 
@@ -254,13 +258,145 @@ func testKubernetesDumbInitSuccessRun(t *testing.T, featureFlagName string, feat
 	assert.NoError(t, err)
 }
 
+func testKubernetesDisableUmask(t *testing.T, featureFlagName string, featureFlagValue bool) {
+	helpers.SkipIntegrationTests(t, "kubectl", "cluster-info")
+
+	customBuildDir := "/custom_builds_dir"
+	tests := map[string]struct {
+		image        string
+		shell        string
+		buildDir     string
+		script       string
+		runAsUser    int64
+		runAsGroup   int64
+		disableUmask bool
+		envars       common.JobVariables
+		verifyFn     func(t *testing.T, out string)
+	}{
+		"umask enabled": {
+			image:      common.TestAlpineImage,
+			shell:      "bash",
+			script:     "ls -lR /builds/gitlab-org/ci-cd/gitlab-runner-pipeline-tests",
+			runAsUser:  int64(1234),
+			runAsGroup: int64(5678),
+			verifyFn: func(t *testing.T, out string) {
+				assert.NotContains(t, out, "1234")
+				assert.NotContains(t, out, "5678")
+				assert.Regexp(t, regexp.MustCompile(`(?m)^.*root\s*root.*gitlab-test.*$`), out)
+			},
+		},
+		"umask disabled": {
+			image:        common.TestAlpineImage,
+			shell:        "bash",
+			script:       "ls -lR /builds/gitlab-org/ci-cd/gitlab-runner-pipeline-tests",
+			runAsUser:    int64(1234),
+			runAsGroup:   int64(5678),
+			disableUmask: true,
+			verifyFn: func(t *testing.T, out string) {
+				assert.NotContains(t, out, "root")
+				assert.Regexp(t, regexp.MustCompile(`(?m)^.*1234\s*5678.*gitlab-test.*$`), out)
+			},
+		},
+		"umask enabled with custom builds_dir": {
+			image:      common.TestAlpineImage,
+			shell:      "bash",
+			buildDir:   customBuildDir,
+			script:     "ls -lR $BUILDS_DIRECTORY/gitlab-org/ci-cd/gitlab-runner-pipeline-tests",
+			runAsUser:  int64(1234),
+			runAsGroup: int64(5678),
+			envars: common.JobVariables{
+				common.JobVariable{Key: "BUILDS_DIRECTORY", Value: customBuildDir},
+			},
+			verifyFn: func(t *testing.T, out string) {
+				assert.NotContains(t, out, "1234")
+				assert.NotContains(t, out, "5678")
+				assert.Regexp(t, regexp.MustCompile(`(?m)^.*root\s*root.*gitlab-test.*$`), out)
+			},
+		},
+		"umask disabled with custom builds_dir": {
+			image:        common.TestAlpineImage,
+			shell:        "bash",
+			buildDir:     customBuildDir,
+			script:       "ls -lR $BUILDS_DIRECTORY/gitlab-org/ci-cd/gitlab-runner-pipeline-tests",
+			runAsUser:    int64(1234),
+			runAsGroup:   int64(5678),
+			disableUmask: true,
+			envars: common.JobVariables{
+				common.JobVariable{Key: "BUILDS_DIRECTORY", Value: customBuildDir},
+			},
+			verifyFn: func(t *testing.T, out string) {
+				assert.NotContains(t, out, "root")
+				assert.Regexp(t, regexp.MustCompile(`(?m)^.*1234\s*5678.*gitlab-test.*$`), out)
+			},
+		},
+	}
+
+	for tn, tc := range tests {
+		t.Run(tn, func(t *testing.T) {
+			build := getTestBuild(t, func() (common.JobResponse, error) {
+				return common.GetRemoteBuildResponse(tc.script)
+			})
+
+			build.Variables = append(build.Variables, tc.envars...)
+			build.Runner.RunnerSettings.Shell = tc.shell
+			build.JobResponse.Image.Name = tc.image
+
+			if tc.buildDir != "" {
+				build.Runner.BuildsDir = tc.buildDir
+				build.Runner.Kubernetes.Volumes = common.KubernetesVolumes{
+					EmptyDirs: []common.KubernetesEmptyDir{
+						common.KubernetesEmptyDir{
+							Name:      "repo",
+							MountPath: "$BUILDS_DIRECTORY",
+						},
+					},
+				}
+			}
+
+			build.Runner.Kubernetes.BuildContainerSecurityContext = common.KubernetesContainerSecurityContext{
+				RunAsUser:  &tc.runAsUser,
+				RunAsGroup: &tc.runAsGroup,
+			}
+			build.Runner.Kubernetes.HelperImage = "registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-latest"
+
+			buildtest.SetBuildFeatureFlag(build, featureFlagName, featureFlagValue)
+			buildtest.SetBuildFeatureFlag(build, "FF_DISABLE_UMASK_FOR_KUBERNETES_EXECUTOR", tc.disableUmask)
+
+			var buf bytes.Buffer
+			err := build.Run(&common.Config{}, &common.Trace{Writer: &buf})
+			assert.NoError(t, err)
+
+			tc.verifyFn(t, buf.String())
+		})
+	}
+}
+
+func testKubernetesNoAdditionalNewLines(t *testing.T, featureFlagName string, featureFlagValue bool) {
+	helpers.SkipIntegrationTests(t, "kubectl", "cluster-info")
+
+	build := getTestBuild(t, func() (common.JobResponse, error) {
+		return common.GetRemoteBuildResponse("for i in $(seq 1 120); do printf .; sleep 0.02; done; echo")
+	})
+
+	build.Runner.RunnerSettings.Shell = "bash"
+	build.JobResponse.Image.Name = common.TestAlpineImage
+	build.Runner.Kubernetes.HelperImage = "registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-latest"
+
+	buildtest.SetBuildFeatureFlag(build, featureFlagName, featureFlagValue)
+
+	var buf bytes.Buffer
+	err := build.Run(&common.Config{}, &common.Trace{Writer: &buf})
+	assert.NoError(t, err)
+	assert.Contains(t, buf.String(), "........................................................................................................................")
+}
+
 func TestBuildScriptSections(t *testing.T) {
 	helpers.SkipIntegrationTests(t, "kubectl", "cluster-info")
 
 	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
-		if shell == "cmd" || shell == "pwsh" || shell == "powershell" {
+		if shell == "pwsh" || shell == "powershell" {
 			// support for pwsh and powershell tracked in https://gitlab.com/gitlab-org/gitlab-runner/-/issues/28119
-			t.Skip("CMD, pwsh, powershell not supported")
+			t.Skip("pwsh, powershell not supported")
 		}
 
 		getRemoteSuccessfulMultiLineBuild := func() (common.JobResponse, error) {
@@ -704,8 +840,8 @@ func testKubernetesCustomPodSpec(t *testing.T, featureFlagName string, featureFl
 	client := getTestKubeClusterClient(t)
 
 	init := func(t *testing.T, _ *common.Build, client *k8s.Clientset, namespace string) {
-		err := retry.NewWithValue(func() (namespaceManager, error) {
-			return newNamespaceManager(client, createNamespace, namespace), nil
+		_, err := retry.NewValue(retry.New(), func() (*v1.Namespace, error) {
+			return newNamespaceManager(client, createNamespace, namespace).Run()
 		}).Run()
 		require.NoError(t, err)
 
@@ -719,8 +855,8 @@ func testKubernetesCustomPodSpec(t *testing.T, featureFlagName string, featureFl
 	}
 
 	finalize := func(t *testing.T, client *k8s.Clientset, namespace string) {
-		err := retry.NewWithValue(func() (namespaceManager, error) {
-			return newNamespaceManager(client, deleteNamespace, namespace), nil
+		_, err := retry.NewValue(retry.New(), func() (*v1.Namespace, error) {
+			return newNamespaceManager(client, deleteNamespace, namespace).Run()
 		}).Run()
 		require.NoError(t, err)
 	}
@@ -822,16 +958,10 @@ containers:
 				deletedPodNameCh <- pod.Name
 			})()
 
-			out, err := buildtest.RunBuildReturningOutput(t, build)
+			err := build.Run(&common.Config{}, &common.Trace{Writer: os.Stdout})
 			assert.Error(t, err)
 
-			podName := <-deletedPodNameCh
-
-			assert.Contains(
-				t,
-				out,
-				fmt.Sprintf("pods %q not found", podName),
-			)
+			<-deletedPodNameCh
 
 			finalize(t, client, tc.namespace)
 		})
@@ -881,7 +1011,7 @@ func testKubernetesBuildFailFeatureFlag(t *testing.T, featureFlagName string, fe
 	err := build.Run(&common.Config{}, &common.Trace{Writer: os.Stdout})
 	require.Error(t, err, "error")
 	var buildError *common.BuildError
-	assert.ErrorAs(t, err, &buildError)
+	require.ErrorAs(t, err, &buildError)
 	assert.Contains(t, err.Error(), "command terminated with exit code 1")
 	assert.Equal(t, 1, buildError.ExitCode)
 }
@@ -1225,25 +1355,67 @@ func testBuildsDirDefaultVolumeFeatureFlag(t *testing.T, featureFlagName string,
 func testBuildsDirVolumeMountEmptyDirFeatureFlag(t *testing.T, featureFlagName string, featureFlagValue bool) {
 	helpers.SkipIntegrationTests(t, "kubectl", "cluster-info")
 
-	build := getTestBuild(t, common.GetRemoteSuccessfulBuild)
-	build.Image.Name = common.TestDockerGitImage
-	buildtest.SetBuildFeatureFlag(build, featureFlagName, featureFlagValue)
-	build.Runner.BuildsDir = "/path/to/builds/dir"
-	build.Runner.Kubernetes.Volumes = common.KubernetesVolumes{
-		EmptyDirs: []common.KubernetesEmptyDir{
-			{
+	tests := map[string]struct {
+		emptyDir   common.KubernetesEmptyDir
+		hasWarning bool
+	}{
+		"emptyDir with empty size": {
+			emptyDir: common.KubernetesEmptyDir{
+				Name:      "repo",
+				MountPath: "/path/to/builds/dir",
+				Medium:    "Memory",
+			},
+		},
+		"emptyDir with untrimed empty size": {
+			emptyDir: common.KubernetesEmptyDir{
+				Name:      "repo",
+				MountPath: "/path/to/builds/dir",
+				Medium:    "Memory",
+				SizeLimit: "  ",
+			},
+		},
+		"emptyDir with valid size": {
+			emptyDir: common.KubernetesEmptyDir{
 				Name:      "repo",
 				MountPath: "/path/to/builds/dir",
 				Medium:    "Memory",
 				SizeLimit: "1G",
 			},
 		},
+		"emptyDir with invalid emptyDir": {
+			emptyDir: common.KubernetesEmptyDir{
+				Name:      "repo",
+				MountPath: "/path/to/builds/dir",
+				Medium:    "Memory",
+				SizeLimit: "invalid",
+			},
+			hasWarning: true,
+		},
 	}
 
-	err := build.Run(&common.Config{}, &common.Trace{Writer: os.Stdout})
-	assert.NoError(t, err)
+	for tn, tc := range tests {
+		t.Run(tn, func(t *testing.T) {
+			build := getTestBuild(t, common.GetRemoteSuccessfulBuild)
+			build.Image.Name = common.TestDockerGitImage
+			buildtest.SetBuildFeatureFlag(build, featureFlagName, featureFlagValue)
+			build.Runner.BuildsDir = "/path/to/builds/dir"
+			build.Runner.Kubernetes.Volumes = common.KubernetesVolumes{
+				EmptyDirs: []common.KubernetesEmptyDir{
+					tc.emptyDir,
+				},
+			}
 
-	assert.Equal(t, "/path/to/builds/dir/gitlab-org/ci-cd/gitlab-runner-pipeline-tests/gitlab-test", build.BuildDir)
+			outBuffer := bytes.NewBuffer(nil)
+			err := build.Run(&common.Config{}, &common.Trace{Writer: outBuffer})
+			assert.NoError(t, err)
+
+			if tc.hasWarning {
+				assert.Contains(t, outBuffer.String(), "invalid limit quantity")
+			}
+
+			assert.Equal(t, "/path/to/builds/dir/gitlab-org/ci-cd/gitlab-runner-pipeline-tests/gitlab-test", build.BuildDir)
+		})
+	}
 }
 
 func testBuildsDirVolumeMountHostPathFeatureFlag(t *testing.T, featureFlagName string, featureFlagValue bool) {
@@ -1273,8 +1445,6 @@ func testBuildsDirVolumeMountHostPathFeatureFlag(t *testing.T, featureFlagName s
 // testKubernetesGarbageCollection tests the deletion of resources via garbage collector once the owning pod is deleted
 func testKubernetesGarbageCollection(t *testing.T, featureFlagName string, featureFlagValue bool) {
 	helpers.SkipIntegrationTests(t, "kubectl", "cluster-info")
-	// this test is known to fail spectacularly when run against minikube.
-	skipIfRunningAgainstMiniKube(t)
 
 	ctxTimeout := time.Minute
 	client := getTestKubeClusterClient(t)
@@ -1296,13 +1466,36 @@ func testKubernetesGarbageCollection(t *testing.T, featureFlagName string, featu
 	}
 
 	validateResourcesDeleted := func(t *testing.T, client *k8s.Clientset, namespace string, podName string) {
-		credentials, err := getSecrets(client, namespace, podName)
-		require.NoError(t, err)
-		configMaps, err := getConfigMaps(client, namespace, podName)
+		// The deletion propagation policy has been shifted to Background
+		// in the MR https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/4339
+		// This means the dependant will be deleted in background and not immediately
+		// A retry is needed to ensure the dependant is deleted at some point
+		creds, err := retry.NewValue(retry.New(), func() ([]v1.Secret, error) {
+			credentials, err := getSecrets(client, namespace, podName)
+			require.NoError(t, err)
+
+			if len(credentials) > 0 {
+				return credentials, errors.New("secrets still exist")
+			}
+
+			return credentials, nil
+		}).Run()
 		require.NoError(t, err)
 
-		assert.Empty(t, credentials)
-		assert.Empty(t, configMaps)
+		cfgMaps, err := retry.NewValue(retry.New(), func() ([]v1.ConfigMap, error) {
+			configMaps, err := getConfigMaps(client, namespace, podName)
+			require.NoError(t, err)
+
+			if len(configMaps) > 0 {
+				return configMaps, errors.New("configMaps still exist")
+			}
+
+			return configMaps, nil
+		}).Run()
+		require.NoError(t, err)
+
+		assert.Empty(t, creds)
+		assert.Empty(t, cfgMaps)
 	}
 
 	tests := map[string]struct {
@@ -1319,8 +1512,8 @@ func testKubernetesGarbageCollection(t *testing.T, featureFlagName string, featu
 		"pod deletion during prepare stage in custom namespace": {
 			namespace: generateRandomNamespace("gc"),
 			init: func(t *testing.T, build *common.Build, client *k8s.Clientset, namespace string) {
-				err := retry.NewWithValue(func() (namespaceManager, error) {
-					return newNamespaceManager(client, createNamespace, namespace), nil
+				_, err := retry.NewValue(retry.New(), func() (*v1.Namespace, error) {
+					return newNamespaceManager(client, createNamespace, namespace).Run()
 				}).Run()
 				require.NoError(t, err)
 
@@ -1333,8 +1526,8 @@ func testKubernetesGarbageCollection(t *testing.T, featureFlagName string, featu
 				assert.Empty(t, configMaps)
 			},
 			finalize: func(t *testing.T, client *k8s.Clientset, namespace string) {
-				err := retry.NewWithValue(func() (namespaceManager, error) {
-					return newNamespaceManager(client, deleteNamespace, namespace), nil
+				_, err := retry.NewValue(retry.New(), func() (*v1.Namespace, error) {
+					return newNamespaceManager(client, deleteNamespace, namespace).Run()
 				}).Run()
 				require.NoError(t, err)
 			},
@@ -1408,17 +1601,134 @@ func testKubernetesGarbageCollection(t *testing.T, featureFlagName string, featu
 			} else {
 				assert.Errorf(t, err, "command terminated with exit code 137")
 			}
-
-			assert.Contains(
-				t,
-				out,
-				fmt.Sprintf("pods %q not found", podName),
-			)
-
 			validateResourcesDeleted(t, client, tc.namespace, podName)
 
 			if tc.finalize != nil {
 				tc.finalize(t, client, tc.namespace)
+			}
+		})
+	}
+}
+
+func testKubernetesNamespaceIsolation(t *testing.T, featureFlagName string, featureFlagValue bool) {
+	helpers.SkipIntegrationTests(t, "kubectl", "cluster-info")
+
+	jobId := rand.Int()
+	expectedNamespace := fmt.Sprintf("ci-job-%d", jobId)
+
+	ctxTimeout := time.Minute
+	client := getTestKubeClusterClient(t)
+
+	validateNamespaceDeleted := func(t *testing.T, client *k8s.Clientset, namespace string) {
+		ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+		defer cancel()
+
+		ns, err := client.CoreV1().Namespaces().Get(
+			ctx,
+			namespace,
+			metav1.GetOptions{},
+		)
+
+		require.NoError(t, err)
+		assert.Equal(t, v1.NamespaceTerminating, ns.Status.Phase)
+	}
+
+	tests := map[string]struct {
+		init     func(t *testing.T, build *common.Build, client *k8s.Clientset, namespace string)
+		finalize func(t *testing.T, client *k8s.Clientset, namespace string)
+	}{
+		"test with default values": {
+			init: func(t *testing.T, build *common.Build, client *k8s.Clientset, namespace string) {
+				credentials, err := getSecrets(client, namespace, "")
+				require.NoError(t, err)
+				configMaps, err := getConfigMaps(client, namespace, "")
+				require.NoError(t, err)
+
+				assert.Empty(t, credentials)
+				assert.Empty(t, configMaps)
+			},
+			finalize: func(t *testing.T, client *k8s.Clientset, namespace string) {
+				_, err := retry.NewValue(retry.New(), func() (*v1.Namespace, error) {
+					return newNamespaceManager(client, deleteNamespace, namespace).Run()
+				}).Run()
+				require.NoError(t, err)
+			},
+		},
+	}
+
+	for tn, tc := range tests {
+		t.Run(tn, func(t *testing.T) {
+			build := getTestBuild(t, func() (common.JobResponse, error) {
+				jobResponse, err := common.GetRemoteBuildResponse(
+					"sleep 5000",
+				)
+				require.NoError(t, err)
+
+				jobResponse.Credentials = []common.Credentials{
+					{
+						Type:     "registry",
+						URL:      "http://example.com",
+						Username: "user",
+						Password: "password",
+					},
+				}
+
+				return jobResponse, nil
+			})
+			build.ID = int64(jobId)
+			build.Runner.Kubernetes.Namespace = "default"
+			build.Runner.Kubernetes.NamespacePerJob = true
+			buildtest.SetBuildFeatureFlag(build, featureFlagName, featureFlagValue)
+
+			if tc.init != nil {
+				tc.init(t, build, client, expectedNamespace)
+			}
+
+			deletedPodNameCh := make(chan string)
+			defer buildtest.OnUserStage(build, func() {
+				ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+				defer cancel()
+				pods, err := client.CoreV1().Pods(expectedNamespace).List(
+					ctx,
+					metav1.ListOptions{
+						LabelSelector: labels.Set(build.Runner.Kubernetes.PodLabels).String(),
+					},
+				)
+				require.NoError(t, err)
+				require.NotEmpty(t, pods.Items)
+				pod := pods.Items[0]
+
+				assert.Equal(t, pod.GetNamespace(), expectedNamespace)
+
+				err = client.
+					CoreV1().
+					Pods(expectedNamespace).
+					Delete(ctx, pod.Name, metav1.DeleteOptions{
+						PropagationPolicy: &kubernetes.PropagationPolicy,
+					})
+				require.NoError(t, err)
+
+				deletedPodNameCh <- pod.Name
+			})()
+
+			out, err := buildtest.RunBuildReturningOutput(t, build)
+
+			<-deletedPodNameCh
+
+			if !featureFlagValue {
+				assert.Contains(
+					t,
+					out,
+					"ERROR: Job failed (system failure):",
+				)
+			} else {
+				assert.Errorf(t, err, "command terminated with exit code 137")
+			}
+
+			validateNamespaceDeleted(t, client, expectedNamespace)
+
+			if tc.finalize != nil {
+				tc.finalize(t, client, expectedNamespace)
 			}
 		})
 	}
@@ -1703,17 +2013,32 @@ func testKubernetesClusterWarningEvent(t *testing.T, featureFlagName string, fea
 	helpers.SkipIntegrationTests(t, "kubectl", "cluster-info")
 
 	tests := map[string]struct {
-		image    string
-		verifyFn func(*testing.T, string, error)
+		image           string
+		retrieveWarning bool
+		verifyFn        func(*testing.T, string, error)
 	}{
 		"invalid image": {
-			image: "alpine333",
+			image:           "alpine:invalid-tag",
+			retrieveWarning: true,
 			verifyFn: func(t *testing.T, out string, err error) {
 				assert.Error(t, err)
 				assert.Contains(
 					t,
 					out,
-					"WARNING: Event retrieved from the cluster: Failed to pull image \"alpine333\": rpc error:",
+					"WARNING: Event retrieved from the cluster: Failed to pull image \"alpine:invalid-tag\"",
+				)
+				assert.Contains(t, out, "WARNING: Event retrieved from the cluster: Error: ErrImagePull")
+				assert.Contains(t, out, "WARNING: Event retrieved from the cluster: Error: ImagePullBackOff")
+			},
+		},
+		"invalid image with feature flag disabled": {
+			image: "alpine:invalid-tag",
+			verifyFn: func(t *testing.T, out string, err error) {
+				assert.Error(t, err)
+				assert.Contains(
+					t,
+					out,
+					"WARNING: Event retrieved from the cluster: Failed to pull image \"alpine:invalid-tag\"",
 				)
 				assert.Contains(t, out, "WARNING: Event retrieved from the cluster: Error: ErrImagePull")
 				assert.Contains(t, out, "WARNING: Event retrieved from the cluster: Error: ImagePullBackOff")
@@ -1733,7 +2058,8 @@ func testKubernetesClusterWarningEvent(t *testing.T, featureFlagName string, fea
 			})
 			build.Runner.Kubernetes.Image = tc.image
 			buildtest.SetBuildFeatureFlag(build, featureFlagName, featureFlagValue)
-			buildtest.SetBuildFeatureFlag(build, "FF_RETRIEVE_POD_WARNING_EVENTS", true)
+			buildtest.SetBuildFeatureFlag(build, "FF_RETRIEVE_POD_WARNING_EVENTS", tc.retrieveWarning)
+			build.Runner.Kubernetes.HelperImage = "registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-latest"
 
 			out, err := buildtest.RunBuildReturningOutput(t, build)
 			tc.verifyFn(t, out, err)
@@ -1946,8 +2272,6 @@ func TestDeletedPodSystemFailureDuringExecution(t *testing.T) {
 
 func testKubernetesWithNonRootSecurityContext(t *testing.T, featureFlagName string, featureFlagValue bool) {
 	helpers.SkipIntegrationTests(t, "kubectl", "cluster-info")
-	// this test is known to fail spectacularly when run against minikube.
-	skipIfRunningAgainstMiniKube(t)
 
 	build := getTestBuild(t, func() (common.JobResponse, error) {
 		return common.GetRemoteBuildResponse("id")
@@ -1960,6 +2284,17 @@ func testKubernetesWithNonRootSecurityContext(t *testing.T, featureFlagName stri
 		RunAsNonRoot: &runAsNonRoot,
 		RunAsUser:    &runAsUser,
 	}
+
+	// We override the home directory, else we get this error from the git run:
+	// 	```
+	// 	Fetching changes...
+	// 	error: could not lock config file //.gitconfig: Permission denied
+	// 	ERROR: Job failed: command terminated with exit code 1
+	// 	```
+	build.Variables = append(build.Variables, common.JobVariable{
+		Key:   "HOME",
+		Value: "/dev/shm",
+	})
 
 	buildtest.SetBuildFeatureFlag(build, featureFlagName, featureFlagValue)
 
@@ -2243,14 +2578,22 @@ func runMultiPullPolicyBuild(t *testing.T, build *common.Build) error {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, &common.BuildError{FailureReason: common.ImagePullFailure})
 
-	assert.Regexp(
-		t,
-		`(?s).*WARNING: Failed to pull image with policy "Always": image pull failed:.*`+
-			`Attempt #2: Trying "IfNotPresent" pull policy for "some\/non-existing\/image" image.*`+
-			`WARNING: Failed to pull image with policy "IfNotPresent":.*`+
-			`image pull failed:.*`,
-		outBuffer.String(),
+	quotedImage := regexp.QuoteMeta("some/non-existing/image")
+	warningFmt := `WARNING: Failed to pull image "%s" for container "[^"]+" with policy "%s": image pull failed:`
+	attemptFmt := `Attempt #%d: Trying "%s" pull policy for "%s" image for container "[^"]+"`
+
+	// We expect
+	//  - the warning for the 1st attempt with "Always", telling us about the pull issue
+	//  - the log of the 2nd attempt with "IfNotPresent"
+	//  - the warning for the 2. attempt with "IfNotPresent", telling us about the 2nd pull issue
+	expectedLogRE := fmt.Sprintf(
+		`(?s)%s.*%s.*%s`,
+		fmt.Sprintf(warningFmt, quotedImage, "Always"),
+		fmt.Sprintf(attemptFmt, 2, "IfNotPresent", quotedImage),
+		fmt.Sprintf(warningFmt, quotedImage, "IfNotPresent"),
 	)
+
+	assert.Regexp(t, expectedLogRE, outBuffer.String())
 
 	return err
 }
@@ -2606,7 +2949,7 @@ func TestConflictingPullPolicies(t *testing.T) {
 
 			require.Error(t, gotErr)
 			assert.Contains(t, gotErr.Error(), test.wantErrMsg)
-			assert.Contains(t, gotErr.Error(), "failed to pull image '"+common.TestAlpineImage)
+			assert.Contains(t, gotErr.Error(), "invalid pull policy for container")
 		})
 	}
 }
@@ -2624,10 +2967,6 @@ func Test_CaptureServiceLogs(t *testing.T) {
 					Key:    "CI_DEBUG_SERVICES",
 					Value:  "1",
 					Public: true,
-				}, {
-					Key:    "POSTGRES_PASSWORD",
-					Value:  "password",
-					Public: true,
 				},
 			},
 			assert: func(out string, err error) {
@@ -2643,7 +2982,8 @@ func Test_CaptureServiceLogs(t *testing.T) {
 			assert: func(out string, err error) {
 				assert.NoError(t, err)
 				assert.NotContains(t, out, "WARNING: invalid value '1' for CI_DEBUG_SERVICES variable")
-				assert.NotRegexp(t, `\[service:postgres-db\] .* Error: Database is uninitialized and superuser password is not specified`, out)
+				assert.NotRegexp(t, `\[service:postgres-db\] .* The files belonging to this database system will be owned by user "postgres"`, out)
+				assert.NotRegexp(t, `\[service:postgres-db\] .* database system is ready to accept connections`, out)
 				assert.NotRegexp(t, `\[service:redis-cache\] .* oO0OoO0OoO0Oo Redis is starting oO0OoO0OoO0O`, out)
 				assert.NotRegexp(t, `\[service:redis-cache\] .* Ready to accept connections`, out)
 			},
@@ -2655,21 +2995,28 @@ func Test_CaptureServiceLogs(t *testing.T) {
 				Public: true,
 			}},
 			assert: func(out string, err error) {
-				assert.Contains(t, out, "WARNING: failed to parse value 'blammo' for CI_DEBUG_SERVICES variable")
-				assert.NotRegexp(t, `\[service:postgres-db\] .* Error: Database is uninitialized and superuser password is not specified`, out)
+				assert.NoError(t, err)
+				assert.Contains(t, out, `WARNING: CI_DEBUG_SERVICES: expected bool got "blammo", using default value: false`)
+				assert.NotRegexp(t, `\[service:postgres-db\] .* The files belonging to this database system will be owned by user "postgres"`, out)
+				assert.NotRegexp(t, `\[service:postgres-db\] .* database system is ready to accept connections`, out)
 				assert.NotRegexp(t, `\[service:redis-cache\] .* oO0OoO0OoO0Oo Redis is starting oO0OoO0OoO0O`, out)
 				assert.NotRegexp(t, `\[service:redis-cache\] .* Ready to accept connections`, out)
 			},
 		},
 	}
 
-	build := getTestBuildWithServices(t, common.GetRemoteSuccessfulBuild, "postgres:14.4", "redis:7.0")
-	build.Services[0].Alias = "db"
-	build.Services[1].Alias = "cache"
-
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
+			build := getTestBuildWithServices(t, common.GetRemoteSuccessfulBuild, "postgres:14.4", "redis:7.0")
+			build.Services[0].Alias = "db"
+			build.Services[1].Alias = "cache"
 			build.Variables = tt.buildVars
+			build.Variables = append(build.Variables, common.JobVariable{
+				Key:    "POSTGRES_PASSWORD",
+				Value:  "password",
+				Public: true,
+			})
+
 			out, err := buildtest.RunBuildReturningOutput(t, build)
 			tt.assert(out, err)
 		})
@@ -2848,6 +3195,186 @@ func Test_ContainerOptionsExpansion(t *testing.T) {
 	assert.Regexp(t, `\[service:postgres-db\]`, out)
 }
 
+func testJobRunningAndPassingWhenServiceStops(t *testing.T, featureFlagName string, featureFlagValue bool) {
+	successfulBuild, err := common.GetRemoteBuildResponse("sleep 12")
+	require.NoError(t, err)
+
+	successfulBuild.Steps = append(
+		successfulBuild.Steps,
+		common.Step{
+			Name:   common.StepNameAfterScript,
+			Script: []string{"echo after script"},
+		},
+	)
+
+	build := &common.Build{
+		JobResponse: successfulBuild,
+		Runner: &common.RunnerConfig{
+			RunnerSettings: common.RunnerSettings{
+				Executor: common.ExecutorKubernetes,
+				Kubernetes: &common.KubernetesConfig{
+					Services: []common.Service{
+						{
+							Name: counterServiceImage,
+						},
+					},
+					Image: common.TestAlpineImage,
+				},
+			},
+		},
+	}
+
+	buildtest.SetBuildFeatureFlag(build, featureFlagName, featureFlagValue)
+
+	err = buildtest.RunBuild(t, build)
+	require.NoError(t, err)
+}
+
+func TestEntrypointLogging(t *testing.T) {
+	t.Run("succeed", testEntrypointLoggingSuccesses)
+	t.Run("fail", testEntrypointLoggingFailures)
+}
+
+func testEntrypointLoggingFailures(t *testing.T) {
+	// When the pollTimeout is smaller than the time it takes for the entrypoint to start the shell, and thus resolve the
+	// startupProbe (roughly 1sec * iterations), then the build should fail but still show _some_ of the entrypoint logs (until
+	// the pod gets killed because of the timeout)
+	// Note: We only use a startup probe in exec mode
+	t.Run("startupProbe does not resolve in time", func(t *testing.T) {
+		const pollTimeout = 4
+		const iterations = 8
+
+		successfulBuild, err := common.GetRemoteSuccessfulBuild()
+		require.NoError(t, err)
+
+		build := &common.Build{
+			JobResponse: successfulBuild,
+			Runner: &common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Executor: common.ExecutorKubernetes,
+					Kubernetes: &common.KubernetesConfig{
+						Image:       "registry.gitlab.com/gitlab-org/gitlab-runner/alpine-entrypoint-pre-post-trap",
+						PollTimeout: pollTimeout,
+					},
+					FeatureFlags: mapFromKeySlices(true, []string{
+						featureflags.KubernetesHonorEntrypoint,
+						featureflags.UseLegacyKubernetesExecutionStrategy,
+					}),
+					Environment: []string{
+						fmt.Sprintf("LOOP_ITERATIONS=%d", iterations),
+					},
+				},
+			},
+		}
+
+		out, err := buildtest.RunBuildReturningOutput(t, build)
+		if assert.Error(t, err, "expected build to fail, but did not") {
+			assert.Contains(t, err.Error(), "timed out")
+		}
+
+		// we see some entrypoint logs
+		assert.Contains(t, out, "some pre message")
+	})
+}
+
+func testEntrypointLoggingSuccesses(t *testing.T) {
+	const pollTimeout = 12
+	const loopIterations = 5
+	defaultFeatureFlags := []string{featureflags.ScriptSections, featureflags.PrintPodEvents}
+
+	expectedLogs := func(phase string, count int) []string {
+		expectedLogs := make([]string, count*2)
+		for idx := 0; idx < count; idx++ {
+			// produces something like: "[entrypoint][post][stdout][5/10] "
+			expectedLogs[idx] = fmt.Sprintf("[entrypoint][%s][stdout][%d/%d] ", phase, idx, count)
+			expectedLogs[idx+count] = fmt.Sprintf("[entrypoint][%s][stderr][%d/%d] ", phase, idx, count)
+		}
+		return expectedLogs
+	}
+
+	runtimeEnvs := map[string]struct {
+		shell string
+		image string
+	}{
+		"bash": {shell: shells.Bash, image: "registry.gitlab.com/gitlab-org/gitlab-runner/alpine-entrypoint-pre-post-trap"},
+		"pwsh": {shell: shells.SNPwsh, image: "registry.gitlab.com/gitlab-org/gitlab-runner/powershell-entrypoint-pre-post-trap"},
+	}
+	modes := map[string][]string{
+		"attach mode": { /* attach mode is the default, no additional FFs needed */ },
+		"exec mode":   {featureflags.UseLegacyKubernetesExecutionStrategy},
+	}
+	tests := map[string]struct {
+		featureFlags  []string
+		expectLogs    []string
+		notExpectLogs []string
+	}{
+		"not honoring entrypoint": {
+			notExpectLogs: append(expectedLogs("pre", loopIterations), expectedLogs("post", loopIterations)...),
+		},
+		"honoring entrypoint": {
+			featureFlags: []string{featureflags.KubernetesHonorEntrypoint},
+			expectLogs:   expectedLogs("pre", loopIterations),
+		},
+	}
+
+	for runtimeName, runtimeEnv := range runtimeEnvs {
+		t.Run(runtimeName, func(t *testing.T) {
+			for mode, modeFeatureFlags := range modes {
+				t.Run(mode, func(t *testing.T) {
+					for testName, testConfig := range tests {
+						t.Run(testName, func(t *testing.T) {
+							successfulBuild, err := common.GetRemoteSuccessfulBuild()
+							require.NoError(t, err)
+
+							build := &common.Build{
+								JobResponse: successfulBuild,
+								Runner: &common.RunnerConfig{
+									RunnerSettings: common.RunnerSettings{
+										Executor: common.ExecutorKubernetes,
+										Kubernetes: &common.KubernetesConfig{
+											Image:       runtimeEnv.image,
+											PollTimeout: pollTimeout,
+										},
+										Shell:        runtimeEnv.shell,
+										FeatureFlags: mapFromKeySlices(true, defaultFeatureFlags, modeFeatureFlags, testConfig.featureFlags),
+										Environment: []string{
+											fmt.Sprintf("LOOP_ITERATIONS=%d", loopIterations),
+										},
+									},
+								},
+							}
+
+							out, err := buildtest.RunBuildReturningOutput(t, build)
+							assert.NoError(t, err)
+
+							for _, s := range testConfig.expectLogs {
+								occurrences := strings.Count(out, s)
+								assert.Equal(t, 1, occurrences, "expected to find %q exactly once, found it %d times", s, occurrences)
+							}
+							for _, s := range testConfig.notExpectLogs {
+								assert.NotContains(t, out, s, "expected output not to contain %q, but does", s)
+							}
+						}) // tests
+					}
+				}) // modes
+			}
+		}) // runtimeEnvs
+	}
+}
+
+// mapFromKeySlices gives you a new map, with some keys already set to the value provided.
+func mapFromKeySlices[K comparable, V any](value V, keySlices ...[]K) map[K]V {
+	m := map[K]V{}
+
+	for _, keySlice := range keySlices {
+		for _, key := range keySlice {
+			m[key] = value
+		}
+	}
+
+	return m
+}
+
 func skipIfRunningAgainstMiniKube(t *testing.T, args ...string) {
 	executable, err := exec.LookPath("minikube")
 	if err != nil {
@@ -2862,5 +3389,124 @@ func skipIfRunningAgainstMiniKube(t *testing.T, args ...string) {
 
 	if strings.Contains(string(out), "kubelet: Running") {
 		t.Skip("Temporarily skipped: issue https://gitlab.com/gitlab-org/gitlab-runner/-/issues/36827")
+	}
+}
+
+func TestKubernetesScriptsBaseDir(t *testing.T) {
+	helpers.SkipIntegrationTests(t, "kubectl", "cluster-info")
+
+	tests := map[string]struct {
+		image    string
+		shell    string
+		script   string
+		baseDir  string
+		verifyFn func(t *testing.T, out string)
+	}{
+		"scripts_base_dir enabled": {
+			image:   common.TestAlpineImage,
+			shell:   "bash",
+			script:  "find /tmp",
+			baseDir: "/tmp",
+			verifyFn: func(t *testing.T, out string) {
+				assert.Regexp(t, regexp.MustCompile(`(?m)^/tmp/scripts-0-0$`), out)
+			},
+		},
+		"scripts_base_dir trailing slash": {
+			image:   common.TestAlpineImage,
+			shell:   "bash",
+			script:  "find /tmp",
+			baseDir: "/tmp/",
+			verifyFn: func(t *testing.T, out string) {
+				assert.Regexp(t, regexp.MustCompile(`(?m)^/tmp/scripts-0-0$`), out)
+			},
+		},
+		"scripts_base_dir disabled": {
+			image:   common.TestAlpineImage,
+			shell:   "bash",
+			script:  "find / -maxdepth 1",
+			baseDir: "",
+			verifyFn: func(t *testing.T, out string) {
+				assert.Regexp(t, regexp.MustCompile(`(?m)^/scripts-0-0$`), out)
+			},
+		},
+	}
+
+	for tn, tc := range tests {
+		t.Run(tn, func(t *testing.T) {
+			build := getTestBuild(t, func() (common.JobResponse, error) {
+				return common.GetRemoteBuildResponse(tc.script)
+			})
+
+			build.Runner.RunnerSettings.Shell = tc.shell
+			build.Runner.RunnerSettings.Kubernetes.ScriptsBaseDir = tc.baseDir
+			build.JobResponse.Image.Name = tc.image
+			build.Runner.Kubernetes.HelperImage = "registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-latest"
+
+			var buf bytes.Buffer
+			err := build.Run(&common.Config{}, &common.Trace{Writer: &buf})
+			assert.NoError(t, err)
+
+			tc.verifyFn(t, buf.String())
+		})
+	}
+}
+
+func TestKubernetesLogsBaseDir(t *testing.T) {
+	helpers.SkipIntegrationTests(t, "kubectl", "cluster-info")
+
+	tests := map[string]struct {
+		image    string
+		shell    string
+		script   string
+		baseDir  string
+		envVars  common.JobVariables
+		verifyFn func(t *testing.T, out string)
+	}{
+		"logs_base_dir enabled": {
+			image:   common.TestAlpineImage,
+			shell:   "bash",
+			script:  "find /tmp",
+			baseDir: "/tmp",
+			verifyFn: func(t *testing.T, out string) {
+				assert.Regexp(t, regexp.MustCompile(`(?m)^/tmp/logs-0-0$`), out)
+			},
+		},
+		"logs_base_dir trailing slash": {
+			image:   common.TestAlpineImage,
+			shell:   "bash",
+			script:  "find /tmp",
+			baseDir: "/tmp/",
+			verifyFn: func(t *testing.T, out string) {
+				assert.Regexp(t, regexp.MustCompile(`(?m)^/tmp/logs-0-0$`), out)
+			},
+		},
+		"logs_base_dir disabled": {
+			image:   common.TestAlpineImage,
+			shell:   "bash",
+			script:  "find / -maxdepth 1",
+			baseDir: "",
+			verifyFn: func(t *testing.T, out string) {
+				assert.Regexp(t, regexp.MustCompile(`(?m)^/logs-0-0$`), out)
+			},
+		},
+	}
+
+	for tn, tc := range tests {
+		t.Run(tn, func(t *testing.T) {
+			build := getTestBuild(t, func() (common.JobResponse, error) {
+				return common.GetRemoteBuildResponse(tc.script)
+			})
+
+			build.Runner.RunnerSettings.Shell = tc.shell
+			build.Runner.RunnerSettings.Kubernetes.LogsBaseDir = tc.baseDir
+			build.JobResponse.Image.Name = tc.image
+			build.Runner.Kubernetes.HelperImage = "registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-latest"
+
+			var buf bytes.Buffer
+			err := build.Run(&common.Config{}, &common.Trace{Writer: &buf})
+			assert.NoError(t, err)
+
+			tc.verifyFn(t, buf.String())
+		})
 	}
 }

@@ -40,7 +40,7 @@ func buildOverwriteVariables(overwrites variableOverwrites, globOverwrites ...ma
 }
 
 func stdoutLogger() buildlogger.Logger {
-	return buildlogger.New(&common.Trace{Writer: os.Stdout}, logrus.WithFields(logrus.Fields{}))
+	return buildlogger.New(&common.Trace{Writer: os.Stdout}, logrus.WithFields(logrus.Fields{}), buildlogger.Options{})
 }
 
 func TestOverwrites(t *testing.T) {
@@ -53,6 +53,7 @@ func TestOverwrites(t *testing.T) {
 		ServiceAccountOverwriteVariableValue string
 		BearerTokenOverwriteVariableValue    string
 		NodeSelectorOverwriteValues          map[string]string
+		NodeTolerationsOverwriteValues       map[string]string
 		PodLabelsOverwriteValues             map[string]string
 		PodAnnotationsOverwriteValues        map[string]string
 		Expected                             *overwrites
@@ -104,8 +105,9 @@ func TestOverwrites(t *testing.T) {
 					"kubernetes.io/arch":             "amd64",
 					"eks.amazonaws.com/capacityType": "SPOT",
 				},
-				PodLabelsOverwriteAllowed:      ".*",
-				PodAnnotationsOverwriteAllowed: ".*",
+				NodeTolerationsOverwriteAllowed: ".*",
+				PodLabelsOverwriteAllowed:       ".*",
+				PodAnnotationsOverwriteAllowed:  ".*",
 				PodLabels: map[string]string{
 					"app":               "gitlab-runner",
 					"chart":             "gitlab-runner-0.27.0",
@@ -165,6 +167,12 @@ func TestOverwrites(t *testing.T) {
 				"KUBERNETES_NODE_SELECTOR_SPOT": "eks.amazonaws.com/capacityType=ON_DEMAND",
 				"KUBERNETES_NODE_SELECTOR_ARCH": "kubernetes.io/arch=arm64",
 			},
+			NodeTolerationsOverwriteValues: map[string]string{
+				"KUBERNETES_NODE_TOLERATIONS_1": "tkey1=tvalue1:teffect1", // tolerate taints with key tkey1, value tvalue1, and effect teffect1
+				"KUBERNETES_NODE_TOLERATIONS_2": "tkey2:teffect2",         // tolerate taints with key tkey2, and effect teffect2, with any value
+				"KUBERNETES_NODE_TOLERATIONS_3": "tkey3",                  // tolerate taints with key tkey3, with any value, any effect
+				"KUBERNETES_NODE_TOLERATIONS_4": "",                       // tolerate taints with any key, any value, and any effect
+			},
 			PodLabelsOverwriteValues: map[string]string{
 				"KUBERNETES_POD_LABELS_1":     "test5=test6=1",
 				"KUBERNETES_POD_LABELS_2":     "test7=test8",
@@ -204,6 +212,12 @@ func TestOverwrites(t *testing.T) {
 					"eks.amazonaws.com/capacityType": "ON_DEMAND",
 					"kubernetes.io/arch":             "arm64",
 				},
+				nodeTolerations: map[string]string{
+					"tkey1=tvalue1": "teffect1",
+					"tkey2":         "teffect2",
+					"tkey3":         "",
+					"":              "",
+				},
 				podLabels: map[string]string{
 					"app":               "gitlab-runner",
 					"chart":             "gitlab-runner-0.27.0-override",
@@ -240,6 +254,11 @@ func TestOverwrites(t *testing.T) {
 					"test1": "test1",
 					"test2": "test2",
 				},
+				NodeTolerations: map[string]string{
+					"tkey1=tvalue1": "not_overwritten",
+					"tkey2":         "",
+					"":              "",
+				},
 				PodLabels: map[string]string{
 					"test5": "test5",
 					"test6": "test6",
@@ -274,6 +293,11 @@ func TestOverwrites(t *testing.T) {
 				"KUBERNETES_NODE_SELECTOR_1": "test3=test3",
 				"KUBERNETES_NODE_SELECTOR_2": "test4=test4",
 			},
+			NodeTolerationsOverwriteValues: map[string]string{
+				"KUBERNETES_NODE_TOLERATIONS_1": "tkey1=tvalue1:teffect1", // tolerate taints with key tkey1, value tvalue1, and effect teffect1
+				"KUBERNETES_NODE_TOLERATIONS_2": "tkey2:teffect2",         // tolerate taints with key tkey2, with any value, and effect teffect2
+				"KUBERNETES_NODE_TOLERATIONS_3": ":teffect3",              // tolerate taints with any key, with any value, and effect teffect3
+			},
 			PodLabelsOverwriteValues: map[string]string{
 				"KUBERNETES_POD_LABELS_1": "test7=test7",
 				"KUBERNETES_POD_LABELS_2": "test8=test8",
@@ -307,6 +331,11 @@ func TestOverwrites(t *testing.T) {
 				nodeSelector: map[string]string{
 					"test1": "test1",
 					"test2": "test2",
+				},
+				nodeTolerations: map[string]string{
+					"tkey1=tvalue1": "not_overwritten",
+					"tkey2":         "",
+					"":              "",
 				},
 				podLabels: map[string]string{
 					"test5": "test5",
@@ -567,6 +596,7 @@ func TestOverwrites(t *testing.T) {
 					HelperEphemeralStorageRequestOverwriteVariableValue:  test.HelperEphemeralStorageRequestOverwriteVariableValue,
 				},
 				test.NodeSelectorOverwriteValues,
+				test.NodeTolerationsOverwriteValues,
 				test.PodLabelsOverwriteValues,
 				test.PodAnnotationsOverwriteValues,
 			)
@@ -601,6 +631,499 @@ func Test_overwriteTooHighError_Is(t *testing.T) {
 		t.Run(fmt.Sprintf("%T", tt.err), func(t *testing.T) {
 			err := overwriteTooHighError{}
 			assert.Equal(t, tt.expectedIs, err.Is(tt.err))
+		})
+	}
+}
+
+func Test_overwrites_evaluateExplicitServiceResourceOverwrite(t *testing.T) {
+	defaultLogger := stdoutLogger()
+	defaultKubernetesConfig := &common.KubernetesConfig{
+		ServiceCPURequest:                                 "100m",
+		ServiceCPULimit:                                   "2",
+		ServiceCPURequestOverwriteMaxAllowed:              "2",
+		ServiceCPULimitOverwriteMaxAllowed:                "3",
+		ServiceMemoryRequest:                              "128Mi",
+		ServiceMemoryLimit:                                "256Mi",
+		ServiceMemoryRequestOverwriteMaxAllowed:           "512Mi",
+		ServiceMemoryLimitOverwriteMaxAllowed:             "1Gi",
+		ServiceEphemeralStorageRequest:                    "128Mi",
+		ServiceEphemeralStorageLimit:                      "256Mi",
+		ServiceEphemeralStorageRequestOverwriteMaxAllowed: "2Gi",
+		ServiceEphemeralStorageLimitOverwriteMaxAllowed:   "4Gi",
+	}
+	defaultOverwrites, err := createOverwrites(defaultKubernetesConfig, common.JobVariables{}, defaultLogger)
+	assert.NoError(t, err)
+	defaultServiceLimits := mustCreateResourceList(
+		t,
+		defaultKubernetesConfig.ServiceCPULimit,
+		defaultKubernetesConfig.ServiceMemoryLimit,
+		defaultKubernetesConfig.ServiceEphemeralStorageLimit,
+	)
+	defaultServiceRequests := mustCreateResourceList(
+		t,
+		defaultKubernetesConfig.ServiceCPURequest,
+		defaultKubernetesConfig.ServiceMemoryRequest,
+		defaultKubernetesConfig.ServiceEphemeralStorageRequest,
+	)
+
+	type testResult struct {
+		limits   api.ResourceList
+		requests api.ResourceList
+	}
+
+	type testResults []testResult
+	tests := []struct {
+		name      string
+		config    *common.KubernetesConfig
+		services  common.Services
+		variables common.JobVariables
+		want      testResults
+	}{
+		{
+			name: "empty, only globals service overwrites",
+			services: common.Services{
+				{
+					Name: "someimage:tag", Alias: "multiple-hyphens-and.multiple.dots",
+				},
+			},
+			want: testResults{
+				{
+					limits:   defaultServiceLimits,
+					requests: defaultServiceRequests,
+				},
+			},
+		},
+		{
+			name: "only specific cpu request",
+			services: common.Services{
+				{
+					Name:  "someimage:tag",
+					Alias: "multiple-hyphens-and.multiple.dots",
+					Variables: common.JobVariables{
+						{
+							Key:   "KUBERNETES_SERVICE_CPU_REQUEST",
+							Value: "500m",
+						},
+					},
+				},
+			},
+			want: testResults{
+				{
+					limits: defaultServiceLimits,
+					requests: mustCreateResourceList(
+						t,
+						"500m",
+						defaultKubernetesConfig.ServiceMemoryRequest,
+						defaultKubernetesConfig.ServiceEphemeralStorageRequest,
+					),
+				},
+			},
+		},
+		{
+			name: "only specific cpu limit",
+			services: common.Services{
+				{
+					Name:  "registry.test.io/image:1234",
+					Alias: "service1",
+					Variables: common.JobVariables{
+						{
+							Key:   "KUBERNETES_SERVICE_CPU_LIMIT",
+							Value: "2",
+						},
+					},
+				},
+			},
+			want: testResults{
+				{
+					limits: mustCreateResourceList(
+						t, "2",
+						defaultKubernetesConfig.ServiceMemoryLimit,
+						defaultKubernetesConfig.ServiceEphemeralStorageLimit,
+					),
+					requests: defaultServiceRequests,
+				},
+			},
+		},
+		{
+			name: "only specific memory request",
+			services: common.Services{
+				{
+					Name:  "foo",
+					Alias: "my--service",
+					Variables: common.JobVariables{
+						{
+							Key:   "KUBERNETES_SERVICE_MEMORY_REQUEST",
+							Value: "500M",
+						},
+					},
+				},
+			},
+
+			want: testResults{
+				{
+					limits: defaultServiceLimits,
+					requests: mustCreateResourceList(
+						t,
+						defaultKubernetesConfig.ServiceCPURequest,
+						"500M",
+						defaultKubernetesConfig.ServiceEphemeralStorageRequest,
+					),
+				},
+			},
+		},
+		{
+			name: "only specific memory limit",
+			services: common.Services{
+				{
+					Name: "random.io:tag1234", Alias: "1234567890",
+					Variables: common.JobVariables{
+						{
+							Key:   "KUBERNETES_SERVICE_MEMORY_LIMIT",
+							Value: "64Mi",
+						},
+					},
+				},
+			},
+			want: testResults{
+				{
+					limits: mustCreateResourceList(
+						t,
+						defaultKubernetesConfig.ServiceCPULimit,
+						"64Mi",
+						defaultKubernetesConfig.ServiceEphemeralStorageLimit,
+					),
+					requests: defaultServiceRequests,
+				},
+			},
+		},
+		{
+			name: "only specific ephemeral storage request",
+			services: common.Services{
+				{
+					Name:  "foo",
+					Alias: "my--service",
+					Variables: common.JobVariables{
+						{
+							Key:   "KUBERNETES_SERVICE_EPHEMERAL_STORAGE_REQUEST",
+							Value: "1Gi",
+						},
+					},
+				},
+			},
+
+			want: testResults{
+				{
+					limits: defaultServiceLimits,
+					requests: mustCreateResourceList(
+						t,
+						defaultKubernetesConfig.ServiceCPURequest,
+						defaultKubernetesConfig.ServiceMemoryRequest,
+						"1Gi",
+					),
+				},
+			},
+		},
+		{
+			name: "only specific ephemeral storage limit",
+			services: common.Services{
+				{
+					Name: "random.io:tag1234", Alias: "1234567890",
+					Variables: common.JobVariables{
+						{
+							Key:   "KUBERNETES_SERVICE_EPHEMERAL_STORAGE_LIMIT",
+							Value: "1Gi",
+						},
+					},
+				},
+			},
+			want: testResults{
+				{
+					limits: mustCreateResourceList(
+						t,
+						defaultKubernetesConfig.ServiceCPULimit,
+						defaultKubernetesConfig.ServiceMemoryLimit,
+						"1Gi",
+					),
+					requests: defaultServiceRequests,
+				},
+			},
+		},
+		{
+			name: "complete requests overwrite",
+			services: common.Services{
+				{
+					Name: "someimage:tag",
+					Variables: common.JobVariables{
+						{
+							Key:   "KUBERNETES_SERVICE_CPU_REQUEST",
+							Value: "500m",
+						},
+						{
+							Key:   "KUBERNETES_SERVICE_MEMORY_REQUEST",
+							Value: "500M",
+						},
+						{
+							Key:   "KUBERNETES_SERVICE_EPHEMERAL_STORAGE_REQUEST",
+							Value: "1Gi",
+						},
+					},
+				},
+			},
+			want: testResults{
+				{
+					limits:   defaultServiceLimits,
+					requests: mustCreateResourceList(t, "500m", "500M", "1Gi"),
+				},
+			},
+		},
+
+		{
+			name: "complete limits overwrite",
+			services: common.Services{
+				{
+					Name: "someimage:tag",
+					Variables: common.JobVariables{
+						{
+							Key:   "KUBERNETES_SERVICE_CPU_LIMIT",
+							Value: "500m",
+						},
+						{
+							Key:   "KUBERNETES_SERVICE_MEMORY_LIMIT",
+							Value: "500M",
+						},
+						{
+							Key:   "KUBERNETES_SERVICE_EPHEMERAL_STORAGE_LIMIT",
+							Value: "1Gi",
+						},
+					},
+				},
+			},
+			want: testResults{
+				{
+					requests: defaultServiceRequests,
+					limits:   mustCreateResourceList(t, "500m", "500M", "1Gi"),
+				},
+			},
+		},
+		{
+			name: "complete requests & limits overwrite",
+			services: common.Services{
+				{
+					Name: "someimage:tag",
+					Variables: common.JobVariables{
+						{
+							Key:   "KUBERNETES_SERVICE_CPU_LIMIT",
+							Value: "500m",
+						},
+						{
+							Key:   "KUBERNETES_SERVICE_MEMORY_LIMIT",
+							Value: "500M",
+						},
+						{
+							Key:   "KUBERNETES_SERVICE_EPHEMERAL_STORAGE_LIMIT",
+							Value: "1Gi",
+						},
+						{
+							Key:   "KUBERNETES_SERVICE_CPU_REQUEST",
+							Value: "300m",
+						},
+						{
+							Key:   "KUBERNETES_SERVICE_MEMORY_REQUEST",
+							Value: "100M",
+						},
+						{
+							Key:   "KUBERNETES_SERVICE_EPHEMERAL_STORAGE_REQUEST",
+							Value: "512Mi",
+						},
+					},
+				},
+			},
+			want: testResults{
+				{
+					requests: mustCreateResourceList(t, "300m", "100M", "512Mi"),
+					limits:   mustCreateResourceList(t, "500m", "500M", "1Gi"),
+				},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o := defaultOverwrites
+			var c *common.KubernetesConfig
+			switch tt.config {
+			case nil:
+				c = defaultKubernetesConfig
+			default:
+				c = tt.config
+			}
+
+			for i, s := range tt.services {
+				err := o.evaluateExplicitServiceResourceOverwrite(
+					c,
+					fmt.Sprintf("%s%d", serviceContainerPrefix, i),
+					s.Variables,
+					defaultLogger,
+				)
+				assert.NoError(t, err)
+				assert.Equal(t, tt.want[i].limits, o.explicitServiceLimits[fmt.Sprintf("%s%d", serviceContainerPrefix, i)])
+				assert.Equal(t, tt.want[i].requests, o.explicitServiceRequests[fmt.Sprintf("%s%d", serviceContainerPrefix, i)])
+			}
+		})
+	}
+}
+
+func Test_overwrites_getServiceResourceLimits(t *testing.T) {
+	defaultLogger := stdoutLogger()
+	defaultKubernetesConfig := &common.KubernetesConfig{
+		ServiceCPURequest:                                 "100m",
+		ServiceCPULimit:                                   "2",
+		ServiceCPURequestOverwriteMaxAllowed:              "2",
+		ServiceCPULimitOverwriteMaxAllowed:                "3",
+		ServiceMemoryRequest:                              "128Mi",
+		ServiceMemoryLimit:                                "256Mi",
+		ServiceMemoryRequestOverwriteMaxAllowed:           "512Mi",
+		ServiceMemoryLimitOverwriteMaxAllowed:             "1Gi",
+		ServiceEphemeralStorageRequest:                    "128Mi",
+		ServiceEphemeralStorageLimit:                      "256Mi",
+		ServiceEphemeralStorageRequestOverwriteMaxAllowed: "2Gi",
+		ServiceEphemeralStorageLimitOverwriteMaxAllowed:   "4Gi",
+	}
+	defaultOverwrites, err := createOverwrites(defaultKubernetesConfig, common.JobVariables{}, defaultLogger)
+	assert.NoError(t, err)
+	err = defaultOverwrites.evaluateMaxServiceResourcesOverwrite(
+		defaultKubernetesConfig,
+		common.JobVariables{},
+		defaultLogger,
+	)
+	assert.NoError(t, err)
+	tests := []struct {
+		name                  string
+		serviceIndex          int
+		explicitServiceLimits map[string]api.ResourceList
+		want                  api.ResourceList
+	}{
+		{
+			name:         "only explicit overwrites",
+			serviceIndex: 58,
+			explicitServiceLimits: map[string]api.ResourceList{
+				fmt.Sprintf("%s%d", serviceContainerPrefix, 0):  mustCreateResourceList(t, "400m", "400M", "100Mi"),
+				fmt.Sprintf("%s%d", serviceContainerPrefix, 58): mustCreateResourceList(t, "200m", "200M", "123Mi"),
+			},
+			want: mustCreateResourceList(t, "200m", "200M", "123Mi"),
+		},
+		{
+			name:         "only explicit overwrites (partial)",
+			serviceIndex: 0,
+			explicitServiceLimits: map[string]api.ResourceList{
+				fmt.Sprintf("%s%d", serviceContainerPrefix, 0): mustCreateResourceList(
+					t, "400m",
+					defaultKubernetesConfig.ServiceMemoryLimit,
+					defaultKubernetesConfig.ServiceEphemeralStorageLimit,
+				),
+			},
+			want: mustCreateResourceList(
+				t, "400m",
+				defaultKubernetesConfig.ServiceMemoryLimit,
+				defaultKubernetesConfig.ServiceEphemeralStorageLimit,
+			),
+		},
+		{
+			name:         "only global overwrites",
+			serviceIndex: 4,
+			want: mustCreateResourceList(
+				t,
+				defaultKubernetesConfig.ServiceCPULimit,
+				defaultKubernetesConfig.ServiceMemoryLimit,
+				defaultKubernetesConfig.ServiceEphemeralStorageLimit,
+			),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o := defaultOverwrites
+			o.explicitServiceLimits = tt.explicitServiceLimits
+			assert.Equal(t, tt.want, o.getServiceResourceLimits(fmt.Sprintf("%s%d", serviceContainerPrefix, tt.serviceIndex)))
+		})
+	}
+}
+
+func Test_overwrites_getServiceResourceRequests(t *testing.T) {
+	defaultLogger := stdoutLogger()
+	defaultKubernetesConfig := &common.KubernetesConfig{
+		ServiceCPURequest:                                 "100m",
+		ServiceCPULimit:                                   "2",
+		ServiceCPURequestOverwriteMaxAllowed:              "2",
+		ServiceCPULimitOverwriteMaxAllowed:                "3",
+		ServiceMemoryRequest:                              "128Mi",
+		ServiceMemoryLimit:                                "256Mi",
+		ServiceMemoryRequestOverwriteMaxAllowed:           "512Mi",
+		ServiceMemoryLimitOverwriteMaxAllowed:             "1Gi",
+		ServiceEphemeralStorageRequest:                    "128Mi",
+		ServiceEphemeralStorageLimit:                      "256Mi",
+		ServiceEphemeralStorageRequestOverwriteMaxAllowed: "2Gi",
+		ServiceEphemeralStorageLimitOverwriteMaxAllowed:   "4Gi",
+	}
+	defaultOverwrites, err := createOverwrites(
+		defaultKubernetesConfig,
+		common.JobVariables{},
+		defaultLogger,
+	)
+	assert.NoError(t, err)
+
+	err = defaultOverwrites.evaluateMaxServiceResourcesOverwrite(
+		defaultKubernetesConfig,
+		common.JobVariables{},
+		defaultLogger,
+	)
+	assert.NoError(t, err)
+
+	tests := []struct {
+		name                    string
+		serviceIndex            int
+		explicitServiceRequests map[string]api.ResourceList
+		want                    api.ResourceList
+	}{
+		{
+			name:         "only explicit overwrites",
+			serviceIndex: 58,
+			explicitServiceRequests: map[string]api.ResourceList{
+				fmt.Sprintf("%s%d", serviceContainerPrefix, 0):  mustCreateResourceList(t, "400m", "400M", "456Mi"),
+				fmt.Sprintf("%s%d", serviceContainerPrefix, 58): mustCreateResourceList(t, "200m", "200M", "654Mi"),
+			},
+			want: mustCreateResourceList(t, "200m", "200M", "654Mi"),
+		},
+		{
+			name:         "only explicit overwrites (partial)",
+			serviceIndex: 0,
+			explicitServiceRequests: map[string]api.ResourceList{
+				fmt.Sprintf("%s%d", serviceContainerPrefix, 0): mustCreateResourceList(
+					t, "400m",
+					defaultKubernetesConfig.ServiceMemoryRequest,
+					defaultKubernetesConfig.ServiceEphemeralStorageRequest,
+				),
+			},
+			want: mustCreateResourceList(
+				t, "400m",
+				defaultKubernetesConfig.ServiceMemoryRequest,
+				defaultKubernetesConfig.ServiceEphemeralStorageRequest,
+			),
+		},
+		{
+			name:         "only global overwrites",
+			serviceIndex: 4,
+			want: mustCreateResourceList(
+				t,
+				defaultKubernetesConfig.ServiceCPURequest,
+				defaultKubernetesConfig.ServiceMemoryRequest,
+				defaultKubernetesConfig.ServiceEphemeralStorageRequest,
+			),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o := defaultOverwrites
+			o.explicitServiceRequests = tt.explicitServiceRequests
+			assert.Equal(t, tt.want, o.getServiceResourceRequests(fmt.Sprintf("%s%d", serviceContainerPrefix, tt.serviceIndex)))
 		})
 	}
 }

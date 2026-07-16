@@ -6,6 +6,10 @@ info: To determine the technical writer assigned to the Stage/Group associated w
 
 # GitLab Runner Autoscaling
 
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** GitLab.com, Self-managed
+
 You can use GitLab Runner autoscaling to automatically scale the runner on public cloud instances.
 When you configure a runner to use an autoscaler, you can manage increases in CI/CD job load by
 leveraging your cloud infrastructure to run multiple jobs simultaneously.
@@ -31,7 +35,7 @@ GitLab Runner Autoscaler is the successor to the autoscaling technology based on
 
 The following autoscaling options are supported for public cloud compute instances.
 
-|                   | Next Runner Autoscaler (Beta)                  | GitLab Runner Docker Machine Autoscaler (GA)                |
+|                   | Next Runner Autoscaler                 | GitLab Runner Docker Machine Autoscaler                |
 |----------------------------|------------------------|------------------------|
 | Amazon Web Services EC2 instances         | **{check-circle}** Yes | **{check-circle}** Yes |
 | Google Compute Engine | **{check-circle}** Yes | **{check-circle}** Yes |
@@ -58,6 +62,10 @@ Docker and GitLab Runner supports, like Ubuntu, Debian, CentOS, or RHEL.
 1. Create an instance to host the runner manager. This **must not** be a spot instance (AWS), or spot virtual machine (GCP, Azure).
 1. [Install GitLab Runner](../install/linux-repository.md) on the instance.
 1. Add the cloud provider credentials to the Runner Manager host machine.
+
+NOTE:
+You can host the runner manager in a container.
+For [GitLab-hosted runners](https://docs.gitlab.com/ee/ci/runners/), the runner manager is hosted on a virtual machine instance.
 
 ### Example credentials configuration for the GitLab Runner Autoscaler
 
@@ -91,6 +99,24 @@ This snippet is in the runners.machine section of the `config.toml` file.
       "amazonec2-security-group=xxxxx",
     ]
 ```
+
+NOTE:
+The credentials file is optional.
+You can use an [AWS Identity and Access Management](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_use_switch-role-ec2_instance-profiles.html)
+(IAM) instance profile for the runner manager in the AWS environment.
+If you do not want to host the runner manager in AWS, you can use the credentials file.
+
+## Implement a fault-tolerant design
+
+To implement a fault-tolerant design and mitigate the risk of a runner manager host failure,
+start with at least two runner managers configured with the same runner tags.
+
+For example, on GitLab.com, multiple runner managers are configured for
+[hosted runners on Linux](https://docs.gitlab.com/ee/ci/runners/hosted_runners/linux.html).
+Each runner manager has the tag `saas-linux-small-amd64`.
+
+With observability and runner fleet metrics, you can adjust the autoscaling parameters to find the
+right balance between efficiency and performance for your organization's typical CI/CD workloads.
 
 ## Configure runner autoscaling executors
 

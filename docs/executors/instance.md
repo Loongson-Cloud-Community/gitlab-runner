@@ -4,10 +4,11 @@ group: Runner
 info: To determine the technical writer assigned to the Stage/Group associated with this page, see https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
 ---
 
-# Instance executor (BETA)
+# Instance executor
 
-> - Introduced in GitLab Runner 15.11.0 as an [Experiment](https://docs.gitlab.com/ee/policy/alpha-beta-support.html).
-> - [Changed](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/29404) to [Beta](https://docs.gitlab.com/ee/policy/alpha-beta-support.html) in GitLab Runner 16.6.
+> - Introduced in GitLab Runner 15.11.0 as an [experiment](https://docs.gitlab.com/ee/policy/experiment-beta-support.html#experiment).
+> - [Changed](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/29404) to [beta](https://docs.gitlab.com/ee/policy/experiment-beta-support.html#beta) in GitLab Runner 16.6.
+> - [Generally available](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/29221) in GitLab Runner 17.1.
 
 The instance executor is an autoscale-enabled executor that creates instances on-demand to accommodate
 the expected volume of jobs that the runner manager processes.
@@ -25,21 +26,20 @@ Nesting is only supported on Apple Silicon instances.
 
 ## Prepare the environment for autoscaling
 
-To enable scaling for your target platform, install the AWS, GCP, or Azure fleeting plugins.
-The AWS plugin is in [Beta](https://docs.gitlab.com/ee/policy/alpha-beta-support.html). The GCP and Azure plugins are [Experiments](https://docs.gitlab.com/ee/policy/alpha-beta-support.html).
-
-For other official plugins developed by GitLab, see the [`fleeting` project](https://gitlab.com/gitlab-org/fleeting).
-
 To prepare the environment for autoscaling:
 
-1. Install the binary for your host platform:
-   - [AWS fleeting plugin](https://gitlab.com/gitlab-org/fleeting/fleeting-plugin-aws/-/releases)
-   - [GCP fleeting plugin](https://gitlab.com/gitlab-org/fleeting/fleeting-plugin-googlecompute/-/releases)
-   - [Azure fleeting plugin](https://gitlab.com/gitlab-org/fleeting/fleeting-plugin-azure/-/releases)
-1. Ensure plugin binaries are discoverable through the `PATH` environment variable.
+1. [Install a fleeting plugin](../fleet_scaling/fleeting.md#install-a-fleeting-plugin) for your target platform
+   where the runner manager is installed and configured.
 1. Create a VM image for the platform you're using. The image must include:
    - Git
    - GitLab Runner
+
+     NOTE:
+     You must install the GitLab Runner binary on the virtual machine, and keep the
+     runner executable in the default path to process job artifacts and cache.
+     You do not have to configure or start the GitLab Runner service itself on the
+     virtual machine.
+
    - Dependencies required by the jobs you plan to run
 
 ## Configure the executor to autoscale
@@ -53,6 +53,19 @@ To configure the instance executor for autoscaling, update the following section
 - [`[runners.autoscaler]`](../configuration/advanced-configuration.md#the-runnersautoscaler-section)
 - [`[runners.instance]`](../configuration/advanced-configuration.md#the-runnersinstance-section)
 
+## `idle_count` and preemptive mode
+
+With fleeting and taskscaler:
+
+- If `idle_count` is greater than `0`, preemptive mode is enabled.
+  The runner manager does not request new CI/CD jobs until idle instances are available.
+  In this mode, CI/CD jobs run almost immediately.
+- If `idle_count` is `0`, preemptive mode is disabled.
+  The runner manager requests new CI/CD jobs regardless of whether idle instances are available to run those jobs.
+  The number of jobs is based on `max_instances` and `capacity_per_instance`.
+  In this mode, start times for CI/CD jobs are slower.
+  You might also not be able to provision new instances and so CI/CD jobs might not run.
+
 ## AWS autoscaling group configuration examples
 
 ### One job per instance
@@ -61,7 +74,7 @@ Prerequisites:
 
 - An AMI with at least `git` and GitLab Runner installed.
 - An AWS Autoscaling group. For the scaling policy use `none`. The runner handles the scaling.
-- An IAM Policy with the [correct permissions](https://gitlab.com/gitlab-org/fleeting/fleeting-plugin-aws#recommended-iam-policy).
+- An IAM Policy with the [correct permissions](https://gitlab.com/gitlab-org/fleeting/plugins/aws#recommended-iam-policy).
 
 This configuration supports:
 
@@ -92,7 +105,10 @@ concurrent = 10
 
   # Autoscaler config
   [runners.autoscaler]
-    plugin = "fleeting-plugin-aws"
+    plugin = "aws" # in GitLab 16.11 and later, ensure you run `gitlab-runner fleeting install` to automatically install the plugin
+
+    # in GitLab 16.10 and earlier, manually install the plugin and use:
+    # plugin = "fleeting-plugin-aws"
 
     capacity_per_instance = 1
     max_use_count = 1
@@ -119,7 +135,7 @@ Prerequisites:
 
 - An AMI with at least `git` and GitLab Runner installed.
 - An AWS Autoscaling group with the scaling policy set to `none`. The runner handles the scaling.
-- An IAM Policy with the [correct permissions](https://gitlab.com/gitlab-org/fleeting/fleeting-plugin-aws#recommended-iam-policy).
+- An IAM Policy with the [correct permissions](https://gitlab.com/gitlab-org/fleeting/plugins/aws#recommended-iam-policy).
 
 This configuration supports:
 
@@ -154,7 +170,10 @@ concurrent = 50
 
   # Autoscaler config
   [runners.autoscaler]
-    plugin = "fleeting-plugin-aws"
+    plugin = "aws" # in GitLab 16.11 and later, ensure you run `gitlab-runner fleeting install` to automatically install the plugin
+
+    # in GitLab 16.10 and earlier, manually install the plugin and use:
+    # plugin = "fleeting-plugin-aws"
 
     capacity_per_instance = 5
     max_use_count = 0
@@ -186,7 +205,7 @@ Prerequisites:
   of the job. The VM images should have at least `git` and GitLab Runner installed.
 - An AWS Autoscaling group. For the scaling policy use `none`, because runner handles the scaling.
   For information about how to set up an ASG for MacOS, see [Implementing autoscaling for EC2 Mac instances](https://aws.amazon.com/blogs/compute/implementing-autoscaling-for-ec2-mac-instances/).
-- An IAM policy with the [correct permissions](https://gitlab.com/gitlab-org/fleeting/fleeting-plugin-aws#recommended-iam-policy).
+- An IAM policy with the [correct permissions](https://gitlab.com/gitlab-org/fleeting/plugins/aws#recommended-iam-policy).
 
 This configuration supports:
 
@@ -228,7 +247,10 @@ concurrent = 8
     max_use_count = 0
     max_instances = 4
 
-    plugin = "fleeting-plugin-aws"
+    plugin = "aws" # in GitLab 16.11 and later, ensure you run `gitlab-runner fleeting install` to automatically install the plugin
+
+    # in GitLab 16.10 and earlier, manually install the plugin and use:
+    # plugin = "fleeting-plugin-aws"
 
     [[runners.autoscaler.policy]]
       idle_count = 2
@@ -253,15 +275,19 @@ concurrent = 8
       timeout  = "20m"
 ```
 
-## GCP instance group configuration examples
+## Google Cloud instance group configuration examples
 
-### One job per instance using a GCP instance group
+### One job per instance using a Google Cloud instance group
 
 Prerequisites:
 
 - A custom image with at least `git` and GitLab Runner installed.
-- A GCP instance group where the autoscaling mode is set to `do not autoscale`. The runner handles the scaling.
-- An IAM policy with the [correct permissions](https://gitlab.com/gitlab-org/fleeting/fleeting-plugin-googlecompute#recommended-iam-policy).
+- A Google Cloud instance group where the autoscaling mode is set to `do not autoscale`. The runner handles the scaling.
+- An IAM policy with the [correct permissions](https://gitlab.com/gitlab-org/fleeting/plugins/googlecloud#required-permissions).
+  If you're deploying your runner in a GKE cluster, you can add an IAM binding
+  between the Kubernetes service account and the GCP service account.
+  You can add this binding with the `iam.workloadIdentityUser` role to authenticate
+  to GCP instead of using a key file with `credentials_file`.
 
 This configuration supports:
 
@@ -292,14 +318,17 @@ concurrent = 10
 
   # Autoscaler config
   [runners.autoscaler]
-    plugin = "fleeting-plugin-googlecompute"
+    plugin = "googlecloud" # for >= 16.11, ensure you run `gitlab-runner fleeting install` to automatically install the plugin
+
+    # for versions < 17.0, manually install the plugin and use:
+    # plugin = "fleeting-plugin-googlecompute"
 
     capacity_per_instance = 1
     max_use_count = 1
     max_instances = 10
 
     [runners.autoscaler.plugin_config] # plugin specific configuration (see plugin documentation)
-      name             = "my-linux-instance-group" # GCP Instance Group name
+      name             = "my-linux-instance-group" # Google Cloud Instance Group name
       project          = "my-gcp-project"
       zone             = "europe-west1-c"
       credentials_file = "/home/user/.config/gcloud/application_default_credentials.json" # optional, default is '~/.config/gcloud/application_default_credentials.json'
@@ -313,13 +342,13 @@ concurrent = 10
       idle_time = "20m0s"
 ```
 
-### Five jobs per instance, unlimited uses, using GCP Instance group
+### Five jobs per instance, unlimited uses, using Google Cloud Instance group
 
 Prerequisites:
 
 - A custom image with at least `git` and GitLab Runner installed.
 - An Instance group. For the "Autoscaling mode" select "do not autoscale", as Runner handles the scaling.
-- An IAM Policy with the [correct permissions](https://gitlab.com/gitlab-org/fleeting/fleeting-plugin-googlecompute#recommended-iam-policy).
+- An IAM Policy with the [correct permissions](https://gitlab.com/gitlab-org/fleeting/plugins/googlecloud#required-permissions).
 
 This configuration supports:
 
@@ -354,14 +383,17 @@ concurrent = 50
 
   # Autoscaler config
   [runners.autoscaler]
-    plugin = "fleeting-plugin-googlecompute"
+    plugin = "googlecloud" # for >= 16.11, ensure you run `gitlab-runner fleeting install` to automatically install the plugin
+
+    # for versions < 17.0, manually install the plugin and use:
+    # plugin = "fleeting-plugin-googlecompute"
 
     capacity_per_instance = 5
     max_use_count = 0
     max_instances = 10
 
     [runners.autoscaler.plugin_config] # plugin specific configuration (see plugin documentation)
-      name             = "my-windows-instance-group" # GCP Instance Group name
+      name             = "my-windows-instance-group" # Google Cloud Instance Group name
       project          = "my-gcp-project"
       zone             = "europe-west1-c"
       credentials_file = "/home/user/.config/gcloud/application_default_credentials.json" # optional, default is '~/.config/gcloud/application_default_credentials.json'
@@ -414,7 +446,10 @@ concurrent = 10
 
   # Autoscaler config
   [runners.autoscaler]
-    plugin = "fleeting-plugin-azure"
+    plugin = "azure" # for >= 16.11, ensure you run `gitlab-runner fleeting install` to automatically install the plugin
+
+    # for versions < 17.0, manually install the plugin and use:
+    # plugin = "fleeting-plugin-azure"
 
     capacity_per_instance = 1
     max_use_count = 1
@@ -423,7 +458,7 @@ concurrent = 10
     [runners.autoscaler.plugin_config] # plugin specific configuration (see plugin documentation)
       name                = "my-linux-scale-set" # Azure scale set name
       subscription_id     = "9b3c4602-cde2-4089-bed8-889e5a3e7102"
-      resource_group_name = "my-resource-group" 
+      resource_group_name = "my-resource-group"
 
     [runners.autoscaler.connector_config]
       username               = "runner"
@@ -437,7 +472,7 @@ concurrent = 10
       idle_time  = "20m0s"
 ```
 
-### Five jobs per instance, unlimited uses, using GCP Instance group
+### Five jobs per instance, unlimited uses, using Google Cloud Instance group
 
 Prerequisites:
 
@@ -477,7 +512,10 @@ concurrent = 50
 
   # Autoscaler config
   [runners.autoscaler]
-    plugin = "fleeting-plugin-azure"
+    plugin = "azure" # for >= 16.11, ensure you run `gitlab-runner fleeting install` to automatically install the plugin
+
+    # for versions < 17.0, manually install the plugin and use:
+    # plugin = "fleeting-plugin-azure"
 
     capacity_per_instance = 5
     max_use_count = 0
@@ -486,7 +524,7 @@ concurrent = 50
     [runners.autoscaler.plugin_config] # plugin specific configuration (see plugin documentation)
       name                = "my-windows-scale-set" # Azure scale set name
       subscription_id     = "9b3c4602-cde2-4089-bed8-889e5a3e7102"
-      resource_group_name = "my-resource-group" 
+      resource_group_name = "my-resource-group"
 
     [runners.autoscaler.connector_config]
       username               = "Administrator"
@@ -504,6 +542,6 @@ concurrent = 50
 
 When working with the Instance executor, you might encounter the following issues:
 
-### sh: 1: eval: Running on ip-x.x.x.x via runner-host...n: not found
+### `sh: 1: eval: Running on ip-x.x.x.x via runner-host...n: not found`
 
 This error typically occurs when the `eval` command in the preparation step fails. To resolve this error, switch to `bash` shell and enable the [feature flag](../configuration/feature-flags.md) `FF_USE_NEW_BASH_EVAL_STRATEGY`.

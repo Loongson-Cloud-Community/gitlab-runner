@@ -64,10 +64,6 @@ func newTestJobTrace(network *common.MockNetwork, config common.RunnerConfig) (*
 		return nil, err
 	}
 
-	// use long mask token to ensure that tests that check for incremental updates
-	// use \n to flush to the network.
-	trace.SetMasked(common.MaskOptions{Phrases: []string{"really_long_mask_token_for_tests"}})
-
 	return trace, err
 }
 
@@ -85,8 +81,8 @@ func TestIgnoreStatusChange(t *testing.T) {
 	require.NoError(t, err)
 
 	b.start()
-	b.Success()
-	b.Fail(errors.New("test"), common.JobFailureData{Reason: "script_failure"})
+	assert.NoError(t, b.Success())
+	assert.NoError(t, b.Fail(errors.New("test"), common.JobFailureData{Reason: "script_failure"}))
 }
 
 func TestTouchJobAbort(t *testing.T) {
@@ -120,7 +116,7 @@ func TestTouchJobAbort(t *testing.T) {
 	b.start()
 	assert.NotNil(t, <-abortCtx.Done(), "should abort the job")
 	assert.Nil(t, cancelCtx.Err(), "should not cancel job")
-	b.Success()
+	assert.NoError(t, b.Success())
 }
 
 func TestTouchJobCancel(t *testing.T) {
@@ -154,7 +150,7 @@ func TestTouchJobCancel(t *testing.T) {
 	b.start()
 	assert.NotNil(t, <-cancelCtx.Done(), "should cancel the job")
 	assert.NoError(t, abortCtx.Err())
-	b.Success()
+	assert.NoError(t, b.Success())
 }
 
 func TestSendPatchAbort(t *testing.T) {
@@ -187,7 +183,7 @@ func TestSendPatchAbort(t *testing.T) {
 	fmt.Fprint(b, "Trace\n")
 	b.start()
 	assert.NotNil(t, <-ctx.Done(), "should abort the job")
-	b.Success()
+	assert.NoError(t, b.Success())
 }
 
 func TestJobOutputLimit(t *testing.T) {
@@ -230,37 +226,10 @@ func TestJobOutputLimit(t *testing.T) {
 	for i := 0; i < traceMessageSize; i++ {
 		fmt.Fprint(b, traceMessage)
 	}
-	b.Success()
+	assert.NoError(t, b.Success())
 
 	assert.Contains(t, receivedTrace.String(), traceMessage)
 	assert.Contains(t, receivedTrace.String(), expectedLogLimitExceededMsg)
-}
-
-func TestJobMasking(t *testing.T) {
-	maskedValues := common.MaskOptions{Phrases: []string{"masked"}}
-	traceMessage := "This string should be masked"
-	traceMaskedMessage := "This string should be [MASKED]"
-
-	mockNetwork := new(common.MockNetwork)
-	defer mockNetwork.AssertExpectations(t)
-
-	ignoreOptionalTouchJob(mockNetwork)
-
-	mockNetwork.On("PatchTrace", mock.Anything, mock.Anything, []byte(traceMaskedMessage), 0, false).
-		Return(common.NewPatchTraceResult(len(traceMaskedMessage), common.PatchSucceeded, 0))
-
-	mockNetwork.On("UpdateJob", mock.Anything, mock.Anything, mock.Anything).
-		Return(common.UpdateJobResult{State: common.UpdateSucceeded})
-
-	jobTrace, err := newTestJobTrace(mockNetwork, jobConfig)
-	require.NoError(t, err)
-
-	jobTrace.SetMasked(maskedValues)
-	jobTrace.start()
-
-	_, err = jobTrace.Write([]byte(traceMessage))
-	require.NoError(t, err)
-	jobTrace.Success()
 }
 
 func TestJobFinishTraceUpdateRetry(t *testing.T) {
@@ -309,7 +278,7 @@ func TestJobFinishTraceUpdateRetry(t *testing.T) {
 
 	b.start()
 	fmt.Fprint(b, "My trace send")
-	b.Success()
+	assert.NoError(t, b.Success())
 }
 
 func TestJobDelayedTraceProcessingWithRejection(t *testing.T) {
@@ -385,7 +354,7 @@ func TestJobDelayedTraceProcessingWithRejection(t *testing.T) {
 
 	b.start()
 	fmt.Fprint(b, "My trace send")
-	b.Success()
+	assert.NoError(t, b.Success())
 }
 
 func TestJobMaxTracePatchSize(t *testing.T) {
@@ -419,7 +388,7 @@ func TestJobMaxTracePatchSize(t *testing.T) {
 
 	b.start()
 	fmt.Fprint(b, "My trace send")
-	b.Success()
+	assert.NoError(t, b.Success())
 }
 
 func TestJobFinishStatusUpdateRetry(t *testing.T) {
@@ -447,7 +416,7 @@ func TestJobFinishStatusUpdateRetry(t *testing.T) {
 		Return(common.UpdateJobResult{State: common.UpdateSucceeded}).Once()
 
 	b.start()
-	b.Success()
+	assert.NoError(t, b.Success())
 }
 
 func TestJobIncrementalPatchSend(t *testing.T) {
@@ -479,7 +448,7 @@ func TestJobIncrementalPatchSend(t *testing.T) {
 	b.start()
 	fmt.Fprint(b, "123456789\n")
 	wg.Wait()
-	b.Success()
+	assert.NoError(t, b.Success())
 }
 
 func TestJobIncrementalStatusRefresh(t *testing.T) {
@@ -517,7 +486,7 @@ func TestJobIncrementalStatusRefresh(t *testing.T) {
 	b.lock.Unlock()
 
 	wg.Wait()
-	b.finish()
+	assert.NoError(t, b.finish())
 }
 
 func TestCancelingJobIncrementalUpdate(t *testing.T) {
@@ -587,7 +556,7 @@ func TestCancelingJobIncrementalUpdate(t *testing.T) {
 			b.start()
 			fmt.Fprint(b, "123456789\n987654321\n")
 			wg.Wait()
-			b.Success()
+			assert.NoError(t, b.Success())
 		})
 	}
 }
@@ -717,7 +686,7 @@ func TestUpdateIntervalChanges(t *testing.T) {
 					10*time.Millisecond,
 				)
 
-				trace.Success()
+				assert.NoError(t, trace.Success())
 			})
 
 			t.Run("touchJob", func(t *testing.T) {
@@ -759,7 +728,7 @@ func TestUpdateIntervalChanges(t *testing.T) {
 					10*time.Millisecond,
 				)
 
-				trace.Success()
+				assert.NoError(t, trace.Success())
 			})
 
 			t.Run("finalStatusUpdate", func(t *testing.T) {
@@ -788,7 +757,7 @@ func TestUpdateIntervalChanges(t *testing.T) {
 
 				trace.start()
 				assert.Equal(t, tt.initialUpdateInterval, trace.getUpdateInterval())
-				trace.Success()
+				assert.NoError(t, trace.Success())
 
 				waitForFinalUpdate.Wait()
 				assert.Equal(t, tt.afterFinalUpdateInterval, trace.getUpdateInterval())
@@ -797,32 +766,24 @@ func TestUpdateIntervalChanges(t *testing.T) {
 	}
 }
 
-// TestJobChecksum validates a completness of crc32 checksum as sent in
-// `UpdateJob`. It ensures that checksum engine generates a checksum of a
-// masked content that is send in a chunks to Rails
 func TestJobChecksum(t *testing.T) {
-	maskedValues := common.MaskOptions{Phrases: []string{"masked"}}
-	traceMessage := "This string should be masked $$$$"
-	traceMaskedMessage := "This string should be [MASKED] $$$$"
+	const traceMessage = "This is a basic log line"
+	const maxTraceSize = 22
 
 	expectedJobInfo := common.UpdateJobInfo{
 		ID:    -1,
 		State: "success",
 		Output: common.JobTraceOutput{
-			Checksum: "crc32:0fc72945", // this is a checksum of `traceMaskedMessage`
-			Bytesize: 35,
+			Checksum: "crc32:367dfeeb", // this is a checksum of `traceMaskedMessage`
+			Bytesize: len(traceMessage),
 		},
 	}
 
 	mockNetwork := new(common.MockNetwork)
 	defer mockNetwork.AssertExpectations(t)
 
-	// 22 is an offset of a space before `[MASKED]`
-	mockNetwork.On("PatchTrace", mock.Anything, mock.Anything, []byte(traceMaskedMessage[0:22]), 0, false).
-		Return(common.NewPatchTraceResult(22, common.PatchSucceeded, 0)).Once()
-
-	mockNetwork.On("PatchTrace", mock.Anything, mock.Anything, []byte(traceMaskedMessage[22:]), 22, false).
-		Return(common.NewPatchTraceResult(len(traceMaskedMessage), common.PatchSucceeded, 0)).Once()
+	mockNetwork.On("PatchTrace", mock.Anything, mock.Anything, []byte(traceMessage[:maxTraceSize]), 0, false).
+		Return(common.NewPatchTraceResult(24, common.PatchSucceeded, 0)).Once()
 
 	mockNetwork.On("UpdateJob", jobConfig, jobCredentials, expectedJobInfo).
 		Return(common.UpdateJobResult{State: common.UpdateSucceeded})
@@ -830,34 +791,31 @@ func TestJobChecksum(t *testing.T) {
 	jobTrace, err := newTestJobTrace(mockNetwork, jobConfig)
 	require.NoError(t, err)
 
-	jobTrace.maxTracePatchSize = 22
-	jobTrace.SetMasked(maskedValues)
+	jobTrace.maxTracePatchSize = maxTraceSize
 	jobTrace.start()
 
 	_, err = jobTrace.Write([]byte(traceMessage))
 	require.NoError(t, err)
-	jobTrace.Success()
+	assert.NoError(t, jobTrace.Success())
 }
 
 func TestJobBytesize(t *testing.T) {
-	maskedValues := common.MaskOptions{Phrases: []string{"secret"}}
 	traceMessage := "Build trace with secret and multi-byte ü character"
-	traceMaskedMessage := "Build trace with [MASKED] and multi-byte ü character"
 
 	expectedJobInfo := common.UpdateJobInfo{
 		ID:    -1,
 		State: "success",
 		Output: common.JobTraceOutput{
-			Checksum: "crc32:984a6af7",
-			Bytesize: 53,
+			Checksum: "crc32:0d7cf601",
+			Bytesize: 51,
 		},
 	}
 
 	mockNetwork := new(common.MockNetwork)
 	defer mockNetwork.AssertExpectations(t)
 
-	mockNetwork.On("PatchTrace", mock.Anything, mock.Anything, []byte(traceMaskedMessage), 0, false).
-		Return(common.NewPatchTraceResult(len(traceMaskedMessage), common.PatchSucceeded, 0)).Once()
+	mockNetwork.On("PatchTrace", mock.Anything, mock.Anything, []byte(traceMessage), 0, false).
+		Return(common.NewPatchTraceResult(len(traceMessage), common.PatchSucceeded, 0)).Once()
 
 	mockNetwork.On("UpdateJob", jobConfig, jobCredentials, expectedJobInfo).
 		Return(common.UpdateJobResult{State: common.UpdateSucceeded})
@@ -866,12 +824,11 @@ func TestJobBytesize(t *testing.T) {
 	require.NoError(t, err)
 
 	jobTrace.maxTracePatchSize = 100
-	jobTrace.SetMasked(maskedValues)
 	jobTrace.start()
 
 	_, err = jobTrace.Write([]byte(traceMessage))
 	require.NoError(t, err)
-	jobTrace.Success()
+	assert.NoError(t, jobTrace.Success())
 }
 
 func TestDynamicForceSendUpdate(t *testing.T) {

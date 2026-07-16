@@ -23,6 +23,7 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/shells/shellstest"
 
 	"github.com/docker/docker/api/types"
+	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -41,9 +42,11 @@ import (
 // Specifying container image platform requires API version >= 1.41
 const minDockerDaemonVersion = "1.41"
 
-var getWindowsImageOnce sync.Once
-var windowsImage string
-var systemIDState = common.NewSystemIDState()
+var (
+	getWindowsImageOnce sync.Once
+	windowsImage        string
+	systemIDState       = common.NewSystemIDState()
+)
 
 var windowsDockerImageTagMappings = map[string]string{
 	windows.V1809: "ltsc2019",
@@ -169,17 +172,6 @@ func getBuildForOS(t *testing.T, getJobResp func() (common.JobResponse, error)) 
 		Runner:      getRunnerConfigForOS(t),
 	}
 
-	// There's a problem with some of our Windows docker tests and git-lfs that makes them flaky.
-	//
-	// To avoid this, for now we're skipping git-lfs calls where possible. This can eventually be removed.
-	// see: https://gitlab.com/gitlab-org/gitlab-runner/-/issues/30865
-	if runtime.GOOS == "windows" {
-		build.Variables = append(build.Variables, common.JobVariable{
-			Key:   "GIT_LFS_SKIP_SMUDGE",
-			Value: "1",
-		})
-	}
-
 	return build
 }
 
@@ -252,7 +244,7 @@ func TestBuildPassingEnvsMultistep(t *testing.T) {
 	helpers.SkipIntegrationTests(t, "docker", "info")
 
 	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
-		if shell == "cmd" || shell == "pwsh" {
+		if shell == "pwsh" {
 			t.Skipf("%s not supported", shell)
 		}
 
@@ -307,9 +299,9 @@ func TestDockerCommandSuccessRunFileVariableContent(t *testing.T) {
 
 func TestBuildScriptSections(t *testing.T) {
 	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
-		if shell == "cmd" || shell == "pwsh" || shell == "powershell" {
+		if shell == "pwsh" || shell == "powershell" {
 			// support for pwsh and powershell tracked in https://gitlab.com/gitlab-org/gitlab-runner/-/issues/28119
-			t.Skip("CMD, pwsh, powershell not supported")
+			t.Skip("pwsh, powershell not supported")
 		}
 
 		build := getBuildForOS(t, func() (common.JobResponse, error) {
@@ -728,8 +720,7 @@ func TestDockerCommandOutput(t *testing.T) {
 	err = build.Run(&common.Config{}, &common.Trace{Writer: &buffer})
 	assert.NoError(t, err)
 
-	re, err :=
-		regexp.Compile("(?m)^Initialized empty Git repository in /builds/gitlab-org/ci-cd/gitlab-runner-pipeline-tests/gitlab-test/.git/")
+	re, err := regexp.Compile("(?m)^Initialized empty Git repository in /builds/gitlab-org/ci-cd/gitlab-runner-pipeline-tests/gitlab-test/.git/")
 	require.NoError(t, err)
 	assert.Regexp(t, re, buffer.String())
 }
@@ -1407,7 +1398,7 @@ func TestDockerCommandWithHelperImageConfig(t *testing.T) {
 	test.SkipIfGitLabCIOn(t, test.OSWindows)
 	helpers.SkipIntegrationTests(t, "docker", "info")
 
-	helperImageConfig := "gitlab/gitlab-runner-helper:x86_64-5a147c92"
+	helperImageConfig := "gitlab/gitlab-runner-helper:x86_64-v16.9.1"
 
 	successfulBuild, err := common.GetRemoteSuccessfulBuild()
 	assert.NoError(t, err)
@@ -1433,9 +1424,9 @@ func TestDockerCommandWithHelperImageConfig(t *testing.T) {
 	assert.Contains(
 		t,
 		out,
-		"Using docker image sha256:3cf24b1b62b6a4c55c5de43db4f50c0ff8b455238c836945d4b5c645411bfc77 for "+
-			"gitlab/gitlab-runner-helper:x86_64-5a147c92 with digest "+
-			"gitlab/gitlab-runner-helper@sha256:836120f351e800cd483402a5910b0a347f9e32e97ac3e94e67e2c005a289cc4c ...",
+		"Using docker image sha256:be0a1939d88dbce6f18b0885662080a6aabc49d7e5e51c6021f36ce327614b13 for "+
+			"gitlab/gitlab-runner-helper:x86_64-v16.9.1 with digest "+
+			"gitlab/gitlab-runner-helper@sha256:24432bb8b93507e7bc4b87327c24317029f1ea0315abf1bc7f71148f2555d681 ...",
 	)
 }
 
@@ -1601,7 +1592,7 @@ func removeBuildContainer(t *testing.T) <-chan string {
 	for len(list) == 0 {
 		time.Sleep(time.Second)
 		nameFilter := filters.Arg("name", "misscont")
-		containerList := types.ContainerListOptions{
+		containerList := container.ListOptions{
 			Filters: filters.NewArgs(nameFilter),
 		}
 		list, err = client.ContainerList(context.Background(), containerList)
@@ -1609,7 +1600,7 @@ func removeBuildContainer(t *testing.T) <-chan string {
 	}
 
 	for _, ctr := range list {
-		err := client.ContainerRemove(context.Background(), ctr.ID, types.ContainerRemoveOptions{Force: true})
+		err := client.ContainerRemove(context.Background(), ctr.ID, container.RemoveOptions{Force: true})
 		require.NoError(t, err)
 	}
 
@@ -1628,8 +1619,10 @@ func TestDockerCommandRunAttempts_InvalidAttempts(t *testing.T) {
 		Public: true,
 	})
 
-	err := build.Run(&common.Config{}, &common.Trace{Writer: os.Stdout})
-	assert.Error(t, err)
+	buf := new(bytes.Buffer)
+	err := build.Run(&common.Config{}, &common.Trace{Writer: buf})
+	require.NoError(t, err)
+	require.Contains(t, buf.String(), "WARNING: EXECUTOR_JOB_SECTION_ATTEMPTS: number of attempts out of the range [1, 10], using default 1")
 }
 
 func TestDockerCommand_WriteToVolumeNonRootImage(t *testing.T) {
@@ -1643,7 +1636,7 @@ func TestDockerCommand_WriteToVolumeNonRootImage(t *testing.T) {
 	helpers.SkipIntegrationTests(t, "docker", "info")
 
 	const volumeBind = "/test"
-	const helperImage = "gitlab/gitlab-runner-helper:x86_64-4c96e5ad"
+	const helperImage = "gitlab/gitlab-runner-helper:x86_64-v16.9.1"
 
 	client, err := docker.New(docker.Credentials{})
 	require.NoError(t, err, "creating docker client")
@@ -1997,7 +1990,7 @@ func Test_CaptureServiceLogs(t *testing.T) {
 			},
 			assert: func(out string, err error) {
 				assert.NoError(t, err)
-				assert.NotContains(t, out, "WARNING: failed to parse value 'trace' for CI_DEBUG_SERVICES variable")
+				assert.NotContains(t, out, "WARNING: CI_DEBUG_SERVICES: expected bool got \"blammo\", using default value: false")
 				assert.Regexp(t, `\[service:(postgres-db|db-postgres)\] .* The files belonging to this database system will be owned by user "postgres"`, out)
 				assert.Regexp(t, `\[service:(postgres-db|db-postgres)\] .* database system is ready to accept connections`, out)
 				assert.Regexp(t, `\[service:(redis-cache|cache-redis)\] .* oO0OoO0OoO0Oo Redis is starting oO0OoO0OoO0O`, out)
@@ -2020,7 +2013,7 @@ func Test_CaptureServiceLogs(t *testing.T) {
 			}},
 			assert: func(out string, err error) {
 				assert.NoError(t, err)
-				assert.Contains(t, out, "WARNING: failed to parse value 'blammo' for CI_DEBUG_SERVICES variable")
+				assert.Contains(t, out, "WARNING: CI_DEBUG_SERVICES: expected bool got \"blammo\", using default value: false")
 				assert.NotRegexp(t, `\[service:(postgres-db|db-postgres)\] .* Error: Database is uninitialized and superuser password is not specified`, out)
 				assert.NotRegexp(t, `\[service:(redis-cache|cache-redis)\] .* oO0OoO0OoO0Oo Redis is starting oO0OoO0OoO0O`, out)
 				assert.NotRegexp(t, `\[service:(redis-cache|cache-redis)\] .* Ready to accept connections`, out)
@@ -2028,12 +2021,12 @@ func Test_CaptureServiceLogs(t *testing.T) {
 		},
 	}
 
-	build := getBuildForOS(t, common.GetRemoteSuccessfulBuild)
-	build.Services = append(build.Services, common.Image{Name: "postgres:14.4", Alias: "db"})
-	build.Services = append(build.Services, common.Image{Name: "redis:7.0", Alias: "cache"})
-
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
+			build := getBuildForOS(t, common.GetRemoteSuccessfulBuild)
+			build.Services = append(build.Services, common.Image{Name: "postgres:14.4", Alias: "db"})
+			build.Services = append(build.Services, common.Image{Name: "redis:7.0", Alias: "cache"})
+
 			build.Variables = tt.buildVars
 			out, err := buildtest.RunBuildReturningOutput(t, &build)
 			tt.assert(out, err)
@@ -2174,7 +2167,6 @@ func testDockerBuildContainerGracefulShutdown(t *testing.T, useInit bool) {
 		t.Run(name, func(t *testing.T) {
 			successfulBuild, err := common.GetRemoteBuildResponse("./long-script-with-cleanup.sh")
 			assert.NoError(t, err)
-			successfulBuild.Image.Name = common.TestAlpineImage
 
 			successfulBuild.GitInfo.Sha = "6353879af977aed75f7f75b7f8084a5cb6f1177a"
 
@@ -2183,7 +2175,10 @@ func testDockerBuildContainerGracefulShutdown(t *testing.T, useInit bool) {
 				Runner: &common.RunnerConfig{
 					RunnerSettings: common.RunnerSettings{
 						Executor: "docker",
-						Docker:   &common.DockerConfig{},
+						Docker: &common.DockerConfig{
+							Image:      "alpine:latest",
+							PullPolicy: common.StringOrArray{common.PullPolicyIfNotPresent},
+						},
 					},
 				},
 			}
@@ -2226,14 +2221,16 @@ func Test_FF_USE_INIT_WITH_DOCKER_EXECUTOR(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			successfulBuild, err := common.GetRemoteBuildResponse("ps -A")
 			assert.NoError(t, err)
-			successfulBuild.Image.Name = common.TestAlpineImage
 
 			build := &common.Build{
 				JobResponse: successfulBuild,
 				Runner: &common.RunnerConfig{
 					RunnerSettings: common.RunnerSettings{
 						Executor: "docker",
-						Docker:   &common.DockerConfig{},
+						Docker: &common.DockerConfig{
+							Image:      "alpine:latest",
+							PullPolicy: common.StringOrArray{common.PullPolicyIfNotPresent},
+						},
 					},
 				},
 			}
@@ -2338,9 +2335,175 @@ func TestDockerCommandWithUser(t *testing.T) {
 		},
 	}
 
-
 	var buffer bytes.Buffer
 	require.NoError(t, build.Run(&common.Config{}, &common.Trace{Writer: &buffer}))
 
 	assert.Regexp(t, "whoami.*\nsquid", buffer.String())
+}
+
+func TestDockerCommand_MacAddressConfig(t *testing.T) {
+	test.SkipIfGitLabCIOn(t, test.OSWindows)
+	helpers.SkipIntegrationTests(t, "docker", "info")
+	test.SkipIfDockerDaemonAPIVersionNotAtLeast(t, minDockerDaemonVersion)
+
+	macAddress := "92:d0:c6:0a:29:33"
+
+	apiVersionAtLeast1_44, err := test.IsDockerDaemonAPIVersionAtLeast("1.44")
+	require.NoError(t, err)
+
+	type testCase struct {
+		networkMode     string
+		networkPerBuild bool
+		expectedRunErr  bool
+		validate        func(*testing.T, types.ContainerJSON)
+	}
+
+	tests := map[string]testCase{
+		"empty (user defined), network per build enabled": {networkMode: "", networkPerBuild: true, validate: func(t *testing.T, info types.ContainerJSON) {
+			assert.Equal(t, "", info.NetworkSettings.MacAddress, "net settings")
+			assert.Len(t, info.NetworkSettings.Networks, 1)
+			for k, v := range info.NetworkSettings.Networks {
+				assert.Contains(t, k, "runner-")
+				assert.Equal(t, macAddress, v.MacAddress, k+" network")
+			}
+		}},
+		"empty (user defined), network per build disabled": {networkMode: "", networkPerBuild: false, validate: func(t *testing.T, info types.ContainerJSON) {
+			assert.Equal(t, macAddress, info.NetworkSettings.MacAddress, "net settings")
+			assert.Len(t, info.NetworkSettings.Networks, 1)
+			for k, v := range info.NetworkSettings.Networks {
+				assert.Equal(t, "bridge", k)
+				assert.Equal(t, macAddress, v.MacAddress, k+" network")
+			}
+		}},
+		"default, network per build enabled": {networkMode: "default", networkPerBuild: true, validate: func(t *testing.T, info types.ContainerJSON) {
+			assert.Equal(t, macAddress, info.NetworkSettings.MacAddress, "net settings")
+			assert.Len(t, info.NetworkSettings.Networks, 1)
+			for k, v := range info.NetworkSettings.Networks {
+				assert.Equal(t, "bridge", k)
+				assert.Equal(t, macAddress, v.MacAddress, k+" network")
+			}
+		}},
+		"default, network per build disabled": {networkMode: "default", networkPerBuild: false, validate: func(t *testing.T, info types.ContainerJSON) {
+			assert.Equal(t, macAddress, info.NetworkSettings.MacAddress, "net settings")
+			assert.Len(t, info.NetworkSettings.Networks, 1)
+			for k, v := range info.NetworkSettings.Networks {
+				assert.Equal(t, "bridge", k)
+				assert.Equal(t, macAddress, v.MacAddress, k+" network")
+			}
+		}},
+		"bridge, network per build enabled": {networkMode: "bridge", networkPerBuild: true, validate: func(t *testing.T, info types.ContainerJSON) {
+			assert.Equal(t, macAddress, info.NetworkSettings.MacAddress, "net settings")
+			assert.Len(t, info.NetworkSettings.Networks, 1)
+			for k, v := range info.NetworkSettings.Networks {
+				assert.Equal(t, "bridge", k)
+				assert.Equal(t, macAddress, v.MacAddress, k+" network")
+			}
+		}},
+		"bridge, network per build disabled": {networkMode: "bridge", networkPerBuild: false, validate: func(t *testing.T, info types.ContainerJSON) {
+			assert.Equal(t, macAddress, info.NetworkSettings.MacAddress, "net settings")
+			assert.Len(t, info.NetworkSettings.Networks, 1)
+			for k, v := range info.NetworkSettings.Networks {
+				assert.Equal(t, "bridge", k)
+				assert.Equal(t, macAddress, v.MacAddress, k+" network")
+			}
+		}},
+		// the cases below fail with "exit code 1" when run in a CI pipeline, and "conflicting options: mac-address and
+		// the network mode" when run locally.
+		"none, network per build enabled":  {networkMode: "none", networkPerBuild: true, expectedRunErr: true},
+		"none, network per build disabled": {networkMode: "none", networkPerBuild: false, expectedRunErr: true},
+
+		"host, network per build enabled": {
+			networkMode: "host", networkPerBuild: true, expectedRunErr: !apiVersionAtLeast1_44,
+			validate: func(t *testing.T, info types.ContainerJSON) {
+				assert.Equal(t, "", info.NetworkSettings.MacAddress, "net settings")
+				assert.Len(t, info.NetworkSettings.Networks, 1)
+				for k, v := range info.NetworkSettings.Networks {
+					assert.Equal(t, "host", k)
+					assert.Equal(t, macAddress, v.MacAddress, k+" network")
+				}
+			},
+		},
+		"host, network per build disabled": {
+			networkMode: "host", networkPerBuild: false, expectedRunErr: !apiVersionAtLeast1_44,
+			validate: func(t *testing.T, info types.ContainerJSON) {
+				assert.Equal(t, "", info.NetworkSettings.MacAddress, "net settings")
+				assert.Len(t, info.NetworkSettings.Networks, 1)
+				for k, v := range info.NetworkSettings.Networks {
+					assert.Equal(t, "host", k)
+					assert.Equal(t, macAddress, v.MacAddress, k+" network")
+				}
+			},
+		},
+	}
+
+	// we'll make some direct docker API calls in this tests...
+	client, err := docker.New(docker.Credentials{})
+	require.NoError(t, err, "creating docker client")
+	defer client.Close()
+
+	ctx := context.Background()
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			runnerID := 987654321
+			// make a build according to the test case parameters...
+			rc := getRunnerConfigForOS(t)
+			rc.Docker.MacAddress = macAddress
+			rc.Docker.NetworkMode = tc.networkMode
+			build := getBuildForOS(t, func() (common.JobResponse, error) {
+				return common.GetRemoteBuildResponse("sleep 3")
+			})
+			build.Runner = rc
+			build.ProjectRunnerID = runnerID
+			build.Variables = append(build.Variables, common.JobVariable{
+				Key:   featureflags.NetworkPerBuild,
+				Value: strconv.FormatBool(tc.networkPerBuild),
+			})
+
+			wg := sync.WaitGroup{}
+			wg.Add(1)
+			defer wg.Wait() // wait for build job to finish
+
+			go func(t *testing.T, tc testCase) {
+				defer wg.Done()
+				// run the build...
+				err := build.Run(&common.Config{}, &common.Trace{Writer: &bytes.Buffer{}})
+
+				if tc.expectedRunErr {
+					assert.Error(t, err, "running build")
+				} else {
+					require.NoError(t, err, "running build")
+				}
+			}(t, tc)
+
+			if tc.expectedRunErr {
+				// we expect build.Run to fail so there's noting else to do...
+				return
+			}
+
+			re := regexp.MustCompile("runner-.*-project-0-concurrent-" + strconv.Itoa(runnerID) + "-.*-build")
+			var ctr types.Container
+			// wait for the build container to be created...
+			require.Eventually(t, func() bool {
+				list, err := client.ContainerList(ctx, container.ListOptions{})
+				assert.NoError(t, err, "listing containers")
+
+				for _, l := range list {
+					for _, n := range l.Names {
+						if re.MatchString(n) {
+							ctr = l
+							return true
+						}
+					}
+				}
+				return false
+			}, time.Second*10, time.Millisecond*500)
+
+			// inspect the build container to examine the MacAddress configuration
+			info, err := client.ContainerInspect(ctx, ctr.ID)
+			assert.NoError(t, err, "inspecting container %q", ctr.ID)
+
+			tc.validate(t, info)
+		})
+	}
 }

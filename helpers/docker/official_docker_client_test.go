@@ -131,7 +131,7 @@ func TestCredentialsConfigEnvOverride(t *testing.T) {
 				client.EnvTLSVerify: "1",
 			},
 			assert: func(t *testing.T, c *officialDockerClient) {
-				assert.False(t, c.client.HTTPClient().Transport.(*http.Transport).TLSClientConfig.InsecureSkipVerify)
+				assert.False(t, c.transport.TLSClientConfig.InsecureSkipVerify)
 			},
 		},
 		// When DOCKER_TLS_VERIFY is "", TLS setup is entirely disabled. For
@@ -144,7 +144,7 @@ func TestCredentialsConfigEnvOverride(t *testing.T) {
 				client.EnvTLSVerify: "",
 			},
 			assert: func(t *testing.T, c *officialDockerClient) {
-				assert.Nil(t, c.client.HTTPClient().Transport.(*http.Transport).TLSClientConfig)
+				assert.Nil(t, c.transport.TLSClientConfig)
 			},
 		},
 
@@ -154,7 +154,7 @@ func TestCredentialsConfigEnvOverride(t *testing.T) {
 				TLSVerify: true,
 			},
 			assert: func(t *testing.T, c *officialDockerClient) {
-				assert.Nil(t, c.client.HTTPClient().Transport.(*http.Transport).TLSClientConfig)
+				assert.Nil(t, c.transport.TLSClientConfig)
 			},
 		},
 		"credentials tls verify set when host is provided": {
@@ -164,7 +164,7 @@ func TestCredentialsConfigEnvOverride(t *testing.T) {
 			},
 			assert: func(t *testing.T, c *officialDockerClient) {
 				assert.Equal(t, "http://credprovided", c.client.DaemonHost())
-				assert.False(t, c.client.HTTPClient().Transport.(*http.Transport).TLSClientConfig.InsecureSkipVerify)
+				assert.False(t, c.transport.TLSClientConfig.InsecureSkipVerify)
 			},
 		},
 	}
@@ -177,7 +177,8 @@ func TestCredentialsConfigEnvOverride(t *testing.T) {
 				client.EnvOverrideHost,
 				client.EnvOverrideAPIVersion,
 				client.EnvOverrideCertPath,
-				client.EnvTLSVerify} {
+				client.EnvTLSVerify,
+			} {
 				original, found := os.LookupEnv(key)
 				if found {
 					defer os.Setenv(key, original)
@@ -202,7 +203,7 @@ func TestClientConfiguration(t *testing.T) {
 		useTestDialerFunc = false
 	}()
 
-	for _, scheme := range []string{"http", "unix"} {
+	for _, scheme := range []string{"http", "unix", "https"} {
 		t.Run(scheme, func(t *testing.T) {
 			if runtime.GOOS == "windows" && scheme == "unix" {
 				t.Skip("unix scheme unsupported on windows")
@@ -214,15 +215,14 @@ func TestClientConfiguration(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			httpClient := client.client.HTTPClient()
-			require.NotNil(t, httpClient.Transport)
+			transport := client.transport
 
-			transport := httpClient.Transport.(*http.Transport)
-
-			assert.Equal(t, defaultTLSHandshakeTimeout, transport.TLSHandshakeTimeout)
-			assert.Equal(t, defaultResponseHeaderTimeout, transport.ResponseHeaderTimeout)
-			assert.Equal(t, defaultExpectContinueTimeout, transport.ExpectContinueTimeout)
-			assert.Equal(t, defaultIdleConnTimeout, transport.IdleConnTimeout)
+			if scheme != "unix" {
+				assert.Equal(t, defaultTLSHandshakeTimeout, transport.TLSHandshakeTimeout)
+				assert.Equal(t, defaultResponseHeaderTimeout, transport.ResponseHeaderTimeout)
+				assert.Equal(t, defaultExpectContinueTimeout, transport.ExpectContinueTimeout)
+				assert.Equal(t, defaultIdleConnTimeout, transport.IdleConnTimeout)
+			}
 			assert.NotNil(t, transport.TLSClientConfig)
 			assert.Equal(t, scheme == "unix", transport.DisableCompression)
 			assert.Equal(t, scheme+"://example.org", client.client.DaemonHost())

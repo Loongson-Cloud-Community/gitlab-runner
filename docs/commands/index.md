@@ -4,7 +4,11 @@ group: Runner
 info: To determine the technical writer assigned to the Stage/Group associated with this page, see https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
 ---
 
-# GitLab Runner commands **(FREE ALL)**
+# GitLab Runner commands
+
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** GitLab.com, Self-managed
 
 GitLab Runner contains a set of commands you use to register, manage, and
 run your builds.
@@ -113,8 +117,8 @@ following commands support the following signals:
 | Command                     | Signal                  | Action                                                                                                   |
 | --------------------------- | ----------------------- | -------------------------------------------------------------------------------------------------------- |
 | `register`                  | **SIGINT**              | Cancel runner registration and delete if it was already registered.                                      |
-| `run`, `exec`, `run-single` | **SIGINT**, **SIGTERM** | Abort all running builds and exit as soon as possible. Use twice to exit now (**forceful shutdown**).    |
-| `run`, `exec`, `run-single` | **SIGQUIT**             | Stop accepting a new builds. Exit as soon as currently running builds do finish (**graceful shutdown**). |
+| `run`, `run-single` | **SIGINT**, **SIGTERM** | Abort all running builds and exit as soon as possible. Use twice to exit now (**forceful shutdown**).    |
+| `run`, `run-single` | **SIGQUIT**             | Stop accepting a new builds. Exit as soon as currently running builds do finish (**graceful shutdown**). |
 | `run`                       | **SIGHUP**              | Force to reload configuration file.                                                                      |
 
 For example, to force a reload of a runner's configuration file, run:
@@ -154,7 +158,6 @@ AUTHOR:
    GitLab Inc. <support@gitlab.com>
 
 COMMANDS:
-   exec                  execute a build locally
    list                  List all configured runners
    run                   run multi runner service
    register              register a new runner
@@ -233,7 +236,7 @@ asked multiple questions during a runner's registration.
 This question can be pre-filled by adding arguments when invoking the registration command:
 
 ```shell
-gitlab-runner register --name my-runner --url "http://gitlab.example.com" --registration-token my-registration-token
+gitlab-runner register --name my-runner --url "http://gitlab.example.com" --token my-authentication-token
 ```
 
 Or by configuring the environment variable before the `register` command:
@@ -241,7 +244,7 @@ Or by configuring the environment variable before the `register` command:
 ```shell
 export CI_SERVER_URL=http://gitlab.example.com
 export RUNNER_NAME=my-runner
-export REGISTRATION_TOKEN=my-registration-token
+export CI_SERVER_TOKEN=my-authentication-token
 gitlab-runner register
 ```
 
@@ -274,7 +277,7 @@ Boolean parameters must be passed in the command line with `--key={true|false}`.
 
 #### `[[runners]]` configuration template file
 
-> [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/4228) in GitLab Runner 12.2.
+> - [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/4228) in GitLab Runner 12.2.
 
 Additional options can be easily configured during runner registration using the
 [configuration template file](../register/index.md#register-with-a-configuration-template) feature.
@@ -488,16 +491,24 @@ It accepts the following parameters.
 
 ### `gitlab-runner run-single`
 
-This is a supplementary command that can be used to run only a single build
-from a single GitLab instance. It doesn't use any configuration file and
-requires to pass all options either as parameters or environment variables.
-The GitLab URL and Runner token need to be specified too.
+> - Ability to use a configuration file [introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/37670) in GitLab Runner 17.1.
 
-For example:
+This is a supplementary command that can be used to run only a single build from
+a single GitLab instance. It can:
 
-```shell
-gitlab-runner run-single -u http://gitlab.example.com -t my-runner-token --executor docker --docker-image ruby:2.7
-```
+- Take all options either as CLI parameters or environment variables, including the GitLab URL
+  and Runner token. For example, a single job with all parameters specified explicitly:
+
+  ```shell
+  gitlab-runner run-single -u http://gitlab.example.com -t my-runner-token --executor docker --docker-image ruby:2.7
+  ```
+
+- Read from a configuration file to use a specific runner's configuration. For example,
+  a single job with a configuration file:
+
+  ```shell
+  gitlab-runner run-single -c ~/.gitlab-runner/config.toml -r runner-name
+  ```
 
 You can see all possible configuration options by using the `--help` flag:
 
@@ -511,122 +522,16 @@ default of `0` means that the runner has no build limit and jobs run forever.
 You can also use the `--wait-timeout` option to control how long the runner waits for a job before
 exiting. The default of `0` means that the runner has no timeout and waits forever between jobs.
 
-### `gitlab-runner exec` (deprecated)
+<!--- start_remove The following content will be removed on remove_date: '2024-08-01' -->
 
-WARNING:
+### `gitlab-runner exec` (removed)
+
 This feature was [deprecated](https://gitlab.com/gitlab-org/gitlab/-/issues/385235) in GitLab 15.7
-and is planned for removal in 17.0. Pipeline syntax and validation [simulation](https://docs.gitlab.com/ee/ci/pipeline_editor/#simulate-a-cicd-pipeline) are available in the GitLab pipeline editor. This change is a breaking change.
+and [removed](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/4740) in 17.0.
+Pipeline syntax and validation [simulation](https://docs.gitlab.com/ee/ci/pipeline_editor/#simulate-a-cicd-pipeline)
+are available in the GitLab pipeline editor.
 
-NOTE:
-Not all features of `.gitlab-ci.yml` are supported by `exec`. Please
-check what exactly is supported in the [limitations of `gitlab-runner exec`](#limitations-of-gitlab-runner-exec)
-section.
-
-This command allows you to run builds locally, trying to replicate the CI
-environment as much as possible. It doesn't need to connect to GitLab, instead
-it reads the local `.gitlab-ci.yml` and creates a new build environment in
-which all the build steps are executed.
-
-This command is useful for fast checking and verifying `.gitlab-ci.yml` as well
-as debugging broken builds since everything is run locally.
-
-When executing `exec` you need to specify the executor and the job name that is
-present in `.gitlab-ci.yml`. The command should be executed from the root
-directory of your Git repository that contains `.gitlab-ci.yml`.
-
-`gitlab-runner exec` clones the current state of the local Git repository.
-Make sure you have committed any changes you want to test beforehand.
-
-For example, the following command executes the job named `tests` locally
-using a shell executor:
-
-```shell
-gitlab-runner exec shell tests
-```
-
-To see a list of available executors, run:
-
-```shell
-gitlab-runner exec
-```
-
-To see a list of all available options for the `shell` executor, run:
-
-```shell
-gitlab-runner exec shell
-```
-
-If you want to use the `docker` executor with the `exec` command, use that in
-context of `docker-machine shell` or `boot2docker shell`. This is required to
-properly map your local directory to the directory inside the Docker container.
-
-Other options are also available:
-
-- To view all possible configuration options, use `--help`:
-
-  ```shell
-  gitlab-runner exec --help
-  ```
-
-- To specify the path of the CI/CD configuration file, if your project doesn't use the default
-  `.gitlab-ci.yml`, use `--cicd-config-file`.
-- To set the job execution timeout (in seconds), use `--timeout`.
-  The default of `1800` means that the execution times out after 30 minutes.
-
-#### Limitations of `gitlab-runner exec`
-
-With the current implementation of `exec`, some of the features of GitLab CI/CD
-may not work or may work partially.
-
-We're currently thinking about how to replace current `exec` implementation,
-to make it fully compatible with all features. Please track [the issue](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/2797)
-for more details.
-
-**Compatibility table - features based on `.gitlab-ci.yml`**
-
-The following features are supported. If a feature is not listed in this table, it is not supported.
-
-| GitLab CI feature | Available with `exec` | Comments                                                                                                                                                                                                                                                  |
-| ----------------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `image`           | yes                   | Extended configuration (`name`, `entrypoint`) are also supported.                                                                                                                                                                                         |
-| `services`        | yes                   | Extended configuration (`name`, `alias`, `entrypoint`, `command`) are also supported.                                                                                                                                                                     |
-| `before_script`   | yes                   | Supports both global and job-level `before_script`.                                                                                                                                                                                                       |
-| `after_script`    | partially             | Global `after_script` is not supported. Only job-level `after_script`; only commands are taken into consideration, `when` is hardcoded to `always`.                                                                                                       |
-| `variables`       | yes                   | Supports default (partially), global, and job-level variables. Default variables are pre-set as seen [in the code](https://gitlab.com/gitlab-org/gitlab-runner/-/blob/c715666c059cc88a354d7cbcb5948b992d23f2a8/helpers/gitlab_ci_yaml_parser/parser.go#L149). |
-| `cache`           | partially             | Regarding the specific configuration it may or may not work as expected.                                                                                                                                                                                  |
-| YAML features     | yes                   | Anchors (`&`), aliases (`*`), map merging (`<<`) are part of YAML specification and are handled by the parser.                                                                                                                                            |
-| `pages`           | partially             | Job's script is executed if explicitly asked, but it doesn't affect pages state, which is managed by GitLab.                                                                                                                                              |
-
-**Compatibility table - features based on variables**
-
-| GitLab CI feature          | Available with `exec` | Comments                     |
-| -------------------------- | --------------------- | ---------------------------- |
-| `GIT_STRATEGY`               | yes                   |                              |
-| `GIT_CHECKOUT`               | yes                   |                              |
-| `GIT_SUBMODULE_STRATEGY`     | yes                   |                              |
-| `GIT_SUBMODULE_PATHS`        | yes                   |                              |
-| `GIT_SUBMODULE_UPDATE_FLAGS` | yes                   |                              |
-| `GIT_SUBMODULE_DEPTH`        | yes                   |                              |
-| `GIT_SUBMODULE_FORCE_HTTPS`  | yes                   |                              |
-| `GET_SOURCES_ATTEMPTS`       | yes                   |                              |
-| `ARTIFACT_DOWNLOAD_ATTEMPTS` | no                    | Artifacts are not supported. |
-| `RESTORE_CACHE_ATTEMPTS`     | yes                   |                              |
-
-**Compatibility table - other features**
-
-| GitLab CI feature | Available with `exec` | Comments             |
-| ----------------- | --------------------- | -------------------- |
-| Secret Variables  | no                    |                      |
-| triggers          | no                    |                      |
-| schedules         | no                    |                      |
-| job timeout       | no                    | Hardcoded to 1 hour. |
-| `[ci skip]`       | no                    |                      |
-
-**Other requirements and limitations**
-
-`gitlab-runner exec docker` can only be used when Docker is installed locally.
-This is needed because GitLab Runner is using host-bind volumes to access the
-Git sources.
+<!--- end_remove -->
 
 ## Internal commands
 
@@ -665,18 +570,6 @@ administrator privileges:
   right click and select `Run as administrator`. You are asked to confirm
   that you want to execute the elevated command prompt.
 
-### `/usr/lib/gitlab-runner: No such file or directory`
-
-The `gitlab-runner` executable was moved from `/usr/lib/` to `/usr/bin/` in
-GitLab 13.3. A symlink pointing `/usr/lib/gitlab-runner` to
-`/usr/bin/gitlab-runner` was added for backwards compatibility. In GitLab 14.0,
-the [symlink was removed](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/26651).
-To resolve the `/usr/lib/gitlab-runner: No such file or directory` error, you
-should do either of the following:
-
-- Call `gitlab-runner` directly (assuming `/usr/bin` is in your `$PATH`).
-- Call `/usr/bin/gitlab-runner`.
-
 ## `gitlab-runner stop` doesn't shut down gracefully
 
 When a runner is installed on a host and runs local executors, it starts additional processes for some operations,
@@ -688,14 +581,16 @@ Here are two ways to prevent this:
 
 - Register the runner as a local service (like `systemd`) with `SIGQUIT` as the kill
   signal, and use `gitlab-runner stop` or `systemctl stop gitlab-runner.service`.
-  Here is an example from the configuration of the shared runners on GitLab.com:
+  Here is an example configuration to enable this behavior:
 
   ```ini
   ; /etc/systemd/system/gitlab-runner.service.d/kill.conf
   [Service]
   KillSignal=SIGQUIT
-  TimeoutStopSec=__REDACTED__
+  TimeoutStopSec=infinity
   ```
+
+  - To apply the configuration change, after you create this file, reload `systemd` with `systemctl daemon-reload`.
 
 - Manually kill the process with `kill -SIGQUIT <pid>`. You have to find the `pid`
   of the main `gitlab-runner` process. You can find this by looking at logs, as

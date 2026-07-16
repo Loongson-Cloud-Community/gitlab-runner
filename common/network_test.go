@@ -214,6 +214,103 @@ func TestSecrets_expandVariables(t *testing.T) {
 	}
 }
 
+func TestGCPSecretManagerSecrets_expandVariables(t *testing.T) {
+	secretName := "my-secret-1234"
+	secretVersion := "version-999"
+	projectNumber := "8888"
+	poolId := "my-pool-123"
+	providerId := "my-provider-123"
+	jwt := "my-jwt"
+
+	variables := JobVariables{
+		{Key: "NAME", Value: secretName},
+		{Key: "VERSION", Value: secretVersion},
+		{Key: "PROJECT_NUMBER", Value: projectNumber},
+		{Key: "POOL_ID", Value: poolId},
+		{Key: "PROVIDER_ID", Value: providerId},
+		{Key: "JWT", Value: jwt},
+	}
+
+	tests := map[string]struct {
+		secrets       Secrets
+		assertSecrets func(t *testing.T, secrets Secrets)
+	}{
+		"no secrets defined": {
+			secrets: nil,
+			assertSecrets: func(t *testing.T, secrets Secrets) {
+				assert.Nil(t, secrets)
+			},
+		},
+		"empty data": {
+			secrets: Secrets{
+				"VAULT": Secret{
+					GCPSecretManager: &GCPSecretManagerSecret{},
+				},
+			},
+			assertSecrets: func(t *testing.T, secrets Secrets) {
+				assert.Equal(t, &GCPSecretManagerSecret{}, secrets["VAULT"].GCPSecretManager)
+			},
+		},
+		"without expansion": {
+			secrets: Secrets{
+				"VAULT": Secret{
+					GCPSecretManager: &GCPSecretManagerSecret{
+						Name:    "my-secret",
+						Version: "latest",
+						Server: GCPSecretManagerServer{
+							ProjectNumber:                        "1234",
+							WorkloadIdentityFederationPoolId:     "pool-id",
+							WorkloadIdentityFederationProviderID: "provider-id",
+							JWT:                                  "jwt",
+						},
+					},
+				},
+			},
+			assertSecrets: func(t *testing.T, secrets Secrets) {
+				assert.Equal(t, "my-secret", secrets["VAULT"].GCPSecretManager.Name)
+				assert.Equal(t, "latest", secrets["VAULT"].GCPSecretManager.Version)
+				assert.Equal(t, "1234", secrets["VAULT"].GCPSecretManager.Server.ProjectNumber)
+				assert.Equal(t, "pool-id", secrets["VAULT"].GCPSecretManager.Server.WorkloadIdentityFederationPoolId)
+				assert.Equal(t, "provider-id", secrets["VAULT"].GCPSecretManager.Server.WorkloadIdentityFederationProviderID)
+				assert.Equal(t, "jwt", secrets["VAULT"].GCPSecretManager.Server.JWT)
+			},
+		},
+		"with expansion": {
+			secrets: Secrets{
+				"VAULT": Secret{
+					GCPSecretManager: &GCPSecretManagerSecret{
+						Name:    "$NAME",
+						Version: "$VERSION",
+						Server: GCPSecretManagerServer{
+							ProjectNumber:                        "$PROJECT_NUMBER",
+							WorkloadIdentityFederationPoolId:     "$POOL_ID",
+							WorkloadIdentityFederationProviderID: "$PROVIDER_ID",
+							JWT:                                  "$JWT",
+						},
+					},
+				},
+			},
+			assertSecrets: func(t *testing.T, secrets Secrets) {
+				assert.Equal(t, secretName, secrets["VAULT"].GCPSecretManager.Name)
+				assert.Equal(t, secretVersion, secrets["VAULT"].GCPSecretManager.Version)
+				assert.Equal(t, projectNumber, secrets["VAULT"].GCPSecretManager.Server.ProjectNumber)
+				assert.Equal(t, poolId, secrets["VAULT"].GCPSecretManager.Server.WorkloadIdentityFederationPoolId)
+				assert.Equal(t, providerId, secrets["VAULT"].GCPSecretManager.Server.WorkloadIdentityFederationProviderID)
+				assert.Equal(t, jwt, secrets["VAULT"].GCPSecretManager.Server.JWT)
+			},
+		},
+	}
+
+	for tn, tt := range tests {
+		t.Run(tn, func(t *testing.T) {
+			assert.NotPanics(t, func() {
+				tt.secrets.expandVariables(variables)
+				tt.assertSecrets(t, tt.secrets)
+			})
+		})
+	}
+}
+
 func TestAzureKeyVaultSecrets_expandVariables(t *testing.T) {
 	testName := "key-name"
 	testVersion := "key-version"
@@ -423,6 +520,119 @@ func Test_Image_ExecutorOptions_UnmarshalJSON(t *testing.T) {
 					assert.Contains(t, got.UnsupportedOptions().Error(), tt.expectedErrMsg[i])
 				}
 			}
+		})
+	}
+}
+
+func TestJobResponse_Run(t *testing.T) {
+	tests := map[string]struct {
+		json     string
+		wantJSON string
+		wantErr  bool
+	}{
+		"steps not used": {
+			json:     `{}`,
+			wantJSON: `{}`,
+		},
+		"steps not used, image is left alone": {
+			json:     `{"Image":{"Name":"registry.gitlab.com/project/image:v1"}}`,
+			wantJSON: `{"Image":{"Name":"registry.gitlab.com/project/image:v1"}}`,
+		},
+		"steps are used": {
+			json: `{"Run":"[{\"Name:\":\"hello\",\"Script\":\"echo hello world\"}]"}`,
+			wantJSON: `
+{
+  "Run":"[{\"Name:\":\"hello\",\"Script\":\"echo hello world\"}]",
+  "Variables":[
+    {
+      "Key":"STEPS",
+      "Value":"[{\"Name:\":\"hello\",\"Script\":\"echo hello world\"}]",
+      "Raw":true
+    }
+  ],
+  "Steps":[
+    {
+      "Name":"script",
+      "Script":["/step-runner ci"],
+      "Timeout":3600,
+      "When":"on_success"
+    }
+  ],
+  "Image":{"Name":"registry.gitlab.com/gitlab-org/step-runner:v0"}
+}`,
+		},
+		"steps are used with image": {
+			json: `
+{
+  "Run":"[{\"Name:\":\"hello\",\"Script\":\"echo hello world\"}]",
+  "Image":{"Name":"registry.gitlab.com/project/image:v1"}
+}`,
+			wantJSON: `
+{
+  "Run":"[{\"Name:\":\"hello\",\"Script\":\"echo hello world\"}]",
+  "Variables":[
+    {
+      "Key":"STEPS",
+      "Value":"[{\"Name:\":\"hello\",\"Script\":\"echo hello world\"}]",
+      "Raw":true
+    }
+  ],
+  "Steps":[
+    {
+      "Name":"script",
+      "Script":["/step-runner ci"],
+      "Timeout":3600,
+      "When":"on_success"
+    }
+  ],
+  "Image":{"Name":"registry.gitlab.com/project/image:v1"}
+}`,
+		},
+		"steps are used with script": {
+			json: `
+{
+  "Run":"[{\"Name:\":\"hello\",\"Script\":\"echo hello world\"}]",
+  "Steps":[
+    {
+      "Name":"script",
+      "Script":["echo hello job"],
+      "Timeout":3600,
+      "When":"on_success"
+    }
+  ]
+}`,
+			wantErr: true,
+		},
+		"steps variable already used": {
+			json: `
+{
+  "Run":"[{\"Name:\":\"hello\",\"Script\":\"echo hello world\"}]",
+  "Variables":[
+    {
+      "Key":"STEPS",
+      "Value":"not steps",
+      "Raw":true
+    }
+  ]
+}`,
+			wantErr: true,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			jobResponse := &JobResponse{}
+			require.NoError(t, json.Unmarshal([]byte(tt.json), &jobResponse))
+
+			err := jobResponse.StepsShim()
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+
+			want := &JobResponse{}
+			require.NoError(t, json.Unmarshal([]byte(tt.wantJSON), &want))
+			require.Equal(t, want, jobResponse)
 		})
 	}
 }

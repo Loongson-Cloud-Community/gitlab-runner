@@ -4,7 +4,11 @@ group: Runner
 info: To determine the technical writer assigned to the Stage/Group associated with this page, see https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
 ---
 
-# Running GitLab Runner behind a proxy **(FREE ALL)**
+# Running GitLab Runner behind a proxy
+
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** GitLab.com, Self-managed
 
 This guide aims specifically to making GitLab Runner with Docker executor work behind a proxy.
 
@@ -70,7 +74,7 @@ world can't.
 NOTE:
 The following apply to OSes with systemd support.
 
-Follow [Docker's documentation](https://docs.docker.com/config/daemon/systemd/#httphttps-proxy)
+Follow [Docker's documentation](https://docs.docker.com/config/daemon/proxy/)
 how to use a proxy.
 
 The service file should look like this:
@@ -84,7 +88,7 @@ Environment="HTTPS_PROXY=http://docker0_interface_ip:3128/"
 ## Adding Proxy variables to the GitLab Runner configuration
 
 The proxy variables need to also be added to the GitLab Runner configuration, so that it can
-get builds assigned from GitLab behind the proxy.
+connect to GitLab.com from behind the proxy.
 
 This is basically the same as adding the proxy to the Docker service above:
 
@@ -101,6 +105,16 @@ This is basically the same as adding the proxy to the Docker service above:
    [Service]
    Environment="HTTP_PROXY=http://docker0_interface_ip:3128/"
    Environment="HTTPS_PROXY=http://docker0_interface_ip:3128/"
+   ```
+
+   To connect GitLab Runner to any internal URLs like a self-managed GitLab
+   instance, set a value for the `NO_PROXY` environment variable.
+
+   ```ini
+   [Service]
+   Environment="HTTP_PROXY=http://docker0_interface_ip:3128/"
+   Environment="HTTPS_PROXY=http://docker0_interface_ip:3128/"
+   Environment="NO_PROXY=gitlab.example.com"
    ```
 
 1. Save the file and flush changes:

@@ -21,7 +21,7 @@ In order to provide Docker and Kubernetes locally Step 3 has you setting Rancher
 
 ## Recommended Environment
 
-The recommended environment on which to install Go and Rancher Desktop for development is a local laptop or desktop. It is possible to use nested-virtualization to run Rancher Desktop in the cloud (which runs `k3s` in a VM) but it's more tricky to setup.
+The recommended environment on which to install Go and Rancher Desktop for development is a local laptop or desktop. It is possible to use nested-virtualization to run Rancher Desktop in the cloud (which runs `k3s` in a VM) but it's more tricky to set up.
 
 ## Runner Shorts Video Tutorials
 
@@ -67,6 +67,8 @@ The simplest way to get your development environment setup is to use `asdf`.
 ```shell
 cd gitlab-runner
 asdf plugin add golang
+asdf plugin add vale
+asdf plugin add yq
 asdf install
 ```
 
@@ -74,9 +76,12 @@ asdf install
 
 ```shell
 sudo apt-get install -y mercurial git-core wget make build-essential
-wget https://storage.googleapis.com/golang/go1.20.10.linux-amd64.tar.gz
+wget https://storage.googleapis.com/golang/go1.22.7.linux-amd64.tar.gz
 sudo tar -C /usr/local -xzf go*-*.tar.gz
 export PATH="$(go env GOBIN):$PATH"
+YQ_BINARY="yq_$(go env GOHOSTOS)_$(go env GOHOSTARCH).tar.gz"
+wget https://github.com/mikefarah/yq/releases/download/latest/${YQ_BINARY}.tar.gz
+sudo tar -C /usr/local -xzf ${YQ_BINARY}.tar.gz
 ```
 
 :::TabTitle CentOS
@@ -84,9 +89,12 @@ export PATH="$(go env GOBIN):$PATH"
 ```shell
 sudo yum install mercurial wget make
 sudo yum groupinstall 'Development Tools'
-wget https://storage.googleapis.com/golang/go1.20.10.linux-amd64.tar.gz
+wget https://storage.googleapis.com/golang/go1.22.7.linux-amd64.tar.gz
 sudo tar -C /usr/local -xzf go*-*.tar.gz
 export PATH="$(go env GOBIN):$PATH"
+YQ_BINARY="yq_$(go env GOHOSTOS)_$(go env GOHOSTARCH).tar.gz"
+wget https://github.com/mikefarah/yq/releases/download/latest/${YQ_BINARY}.tar.gz
+sudo tar -C /usr/local -xzf ${YQ_BINARY}.tar.gz
 ```
 
 :::TabTitle macOS
@@ -94,37 +102,47 @@ export PATH="$(go env GOBIN):$PATH"
 Using binary package:
 
 ```shell
-wget https://storage.googleapis.com/golang/go1.20.10.darwin-amd64.tar.gz
+wget https://storage.googleapis.com/golang/go1.22.7.darwin-amd64.tar.gz
 sudo tar -C /usr/local -xzf go*-*.tar.gz
 export PATH="$(go env GOBIN):$PATH"
+YQ_BINARY="yq_$(go env GOHOSTOS)_$(go env GOHOSTARCH).tar.gz"
+wget https://github.com/mikefarah/yq/releases/download/latest/${YQ_BINARY}.tar.gz
+sudo tar -C /usr/local -xzf ${YQ_BINARY}.tar.gz
 ```
 
 Using installation package:
 
 ```shell
-wget https://storage.googleapis.com/golang/go1.20.10.darwin-amd64.pkg
+wget https://storage.googleapis.com/golang/go1.22.7.darwin-amd64.pkg
 open go*-*.pkg
 export PATH="$(go env GOBIN):$PATH"
+YQ_BINARY="yq_$(go env GOHOSTOS)_$(go env GOHOSTARCH).tar.gz"
+wget https://github.com/mikefarah/yq/releases/download/latest/${YQ_BINARY}.tar.gz
+sudo tar -C /usr/local -xzf ${YQ_BINARY}.tar.gz
 ```
 
 :::TabTitle FreeBSD
 
 ```shell
-pkg install go-1.20.10 gmake git mercurial
+pkg install go-1.22.7 gmake git mercurial
 export PATH="$(go env GOBIN):$PATH"
+YQ_BINARY="yq_$(go env GOHOSTOS)_$(go env GOHOSTARCH).tar.gz"
+wget https://github.com/mikefarah/yq/releases/download/latest/${YQ_BINARY}.tar.gz
+sudo tar -C /usr/local -xzf ${YQ_BINARY}.tar.gz
 ```
 
 ::EndTabs
 
 ## 3. Install Rancher Desktop
 
-The Docker Engine is required to create pre-built image that is embedded into GitLab Runner and loaded when using Docker executor. A local Kubernetes cluster is helpful for developing Kubernetes executor. Rancher Desktop provides both.
+The Docker Engine is required to create a pre-built image that is embedded into GitLab Runner and loaded when using Docker executor. A local Kubernetes cluster is helpful for developing Kubernetes executor. Rancher Desktop provides both.
 
 To install Rancher Desktop, follow the
 [installation instructions](https://docs.rancherdesktop.io/getting-started/installation/) for your OS.
 
-NOTE:
-Be sure to configure Rancher Desktop to use `dockerd (moby)` and not `containerd`.
+> Be sure to configure Rancher Desktop to use `dockerd (moby)` and have `Administrative Access` enabled.
+>
+> ![rancher-configuration](img/rancher-configuration.png)
 
 ## 4. Install GitLab Runner dependencies
 
@@ -140,7 +158,7 @@ asdf reshim
 Compile GitLab Runner using the Go toolchain:
 
 ```shell
-GIT_LFS_VERSION=3.4.0 make runner-and-helper-bin-host
+make runner-and-helper-bin-host
 ```
 
 `make runner-and-helper-bin-host` is a superset of `make runner-bin-host` which in addition
@@ -252,7 +270,7 @@ skipped.
 
 These are the binaries that you can install:
 
-1. [VirtualBox](https://www.virtualbox.org/wiki/Downloads) and [Vagrant](https://developer.hashicorp.com/vagrant/downloads); the [Vagrant Parallels plugin](https://github.com/Parallels/vagrant-parallels) is also required
+1. [VirtualBox](https://www.virtualbox.org/wiki/Downloads) and [Vagrant](https://developer.hashicorp.com/vagrant/install); the [Vagrant Parallels plugin](https://github.com/Parallels/vagrant-parallels) is also required
 1. [kubectl](https://kubernetes.io/docs/tasks/tools/) with
    [minikube](https://github.com/kubernetes/minikube)
 1. [Parallels Pro or Business edition](https://www.parallels.com/products/desktop/)
@@ -383,17 +401,17 @@ and [integration tests](https://en.wikipedia.org/wiki/Integration_testing) in th
 
 - Unit test files have a suffix of `_test.go` and contain the following build directive in the header:
 
-    ```go
-    // go:build !integration
+  ```go
+  // go:build !integration
 
-    ```
+  ```
 
 - Integration test files have a suffix of `_integration_test.go` and contain the following build directive in the header:
 
-    ```go
-    // go:build integration
+  ```go
+  // go:build integration
 
-    ```
+  ```
 
   They can be run by adding `-tags=integration` to the `go test` command.
 
@@ -401,7 +419,7 @@ To test the state of the build directives in test files, `make check_test_direct
 
 ## Developing for Windows on a non-windows environment
 
-We provide a [Vagrantfile](https://gitlab.com/gitlab-org/gitlab-runner/tree/main/Vagrantfile)
+We provide a [Vagrantfile](https://gitlab.com/gitlab-org/gitlab-runner/-/blob/main/Vagrantfile)
 to help you run a Windows Server 2019 or Windows 10 instance, since we
 are using [multiple machines](https://developer.hashicorp.com/vagrant/docs/multi-machine) inside of Vagrant.
 
@@ -439,4 +457,4 @@ you can use `cd $Env:RUNNER_SRC`.
 
 1. [Reviewing GitLab Runner merge requests](reviewing-gitlab-runner.md)
 1. [Add support for new Windows Version](add-windows-version.md)
-1. [Runner Group - Team Resources](https://about.gitlab.com/handbook/engineering/development/ops/verify/runner/team-resources/#overview)
+1. [Runner Group - Team Resources](https://handbook.gitlab.com/handbook/engineering/development/ops/verify/runner/team-resources/#overview)

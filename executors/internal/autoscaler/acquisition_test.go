@@ -223,14 +223,12 @@ func TestAcquisitionRef_Prepare(t *testing.T) {
 				if tc.tunnelDialErr != nil || tc.mockNestingClientDelete {
 					nestingClient.EXPECT().Delete(mock.Anything, testVM.id).Return(nil).Once()
 				}
-			} else {
-				if tc.mockDialerClose {
-					fleetingDialer.EXPECT().Close().Return(nil).Once()
-				}
+			} else if tc.mockDialerClose {
+				fleetingDialer.EXPECT().Close().Return(nil).Once()
 			}
 
 			logger, _ := test.NewNullLogger()
-			bl := buildlogger.New(nil, logrus.NewEntry(logger))
+			bl := buildlogger.New(nil, logrus.NewEntry(logger), buildlogger.Options{})
 
 			options := executorPrepareOptions(tc.jobImage, tc.nestingCfgImage, testNestingHost, testVariableValue)
 			options.Config.Autoscaler.VMIsolation.Enabled = tc.vmIsolationEnabled
@@ -245,6 +243,7 @@ func TestAcquisitionRef_Prepare(t *testing.T) {
 			}
 
 			if setAcq {
+				acq.EXPECT().WithContext(ctx).Return(ctx, cancel)
 				acq.EXPECT().InstanceConnectInfo(mock.Anything).Return(fleetingprovider.ConnectInfo{}, tc.instanceConnectInfoErr).Once()
 				if tc.vmIsolationEnabled && tc.mockNestingClientCreate {
 					acq.EXPECT().Slot().Return(testSlot).Once()

@@ -4,7 +4,11 @@ group: Runner
 info: To determine the technical writer assigned to the Stage/Group associated with this page, see https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
 ---
 
-# Security for self-managed runners **(FREE ALL)**
+# Security for self-managed runners
+
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** GitLab.com, Self-managed
 
 A GitLab CI/CD pipeline is a workflow automation engine used for simple or complex DevOps automation tasks. Because these pipelines enable a remote code execution service, you should implement the following process to reduce security risks:
 
@@ -55,10 +59,6 @@ containers.
 
 By enabling privileged mode, you are effectively disabling all the container's security
 mechanisms and exposing your host to privilege escalation, which can lead to container breakout.
-
-It is especially risky when runners are shared between several organizations.
-For example, an instance-wide runner in a service like GitLab.com, where multiple
-separate organizations can work concurrently.
 
 If you use a Docker Machine executor, we also strongly recommend to use the `MaxBuilds = 1` setting,
 which ensures that a single autoscaled VM (potentially compromised because of the security weakness
@@ -175,3 +175,10 @@ the Internet - for dependency pulling etc.
 If you are using a static host for a runner, whether bare-metal or virtual machine, you should implement security best practices for the host operating system.
 
 Malicious code executed in the context of a CI job could compromise the host, so security protocols can help mitigate the impact. Other points to keep in mind include securing or removing files such as SSH keys from the host system that may enable an attacker to access other endpoints in the environment.
+
+### Clean up the `.git` folder after each build
+
+If you use a static host for your runner, you can implement an additional layer of security by enabling
+the `FF_ENABLE_JOB_CLEANUP` [feature flag](../configuration/feature-flags.md).
+
+When you enable `FF_ENABLE_JOB_CLEANUP`, the build directory your runner uses on the host is cleaned up after each build.

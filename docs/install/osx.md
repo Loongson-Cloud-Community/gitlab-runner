@@ -4,22 +4,28 @@ group: Runner
 info: To determine the technical writer assigned to the Stage/Group associated with this page, see https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
 ---
 
-# Install GitLab Runner on macOS **(FREE ALL)**
+# Install GitLab Runner on macOS
 
-GitLab Runner can be installed and updated on macOS.
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** GitLab.com, Self-managed
+
+This page contains instructions about installing GitLab Runner on macOS (Apple Silicon and Intel x86-64).
+
+For information about troubleshooting, see [Troubleshooting GitLab Runner](../faq/index.md).
 
 1. Download the binary for your system:
 
    - For Intel-based systems:
 
      ```shell
-     sudo curl --output /usr/local/bin/gitlab-runner "https://gitlab-runner-downloads.s3.amazonaws.com/latest/binaries/gitlab-runner-darwin-amd64"
+     sudo curl --output /usr/local/bin/gitlab-runner "https://s3.dualstack.us-east-1.amazonaws.com/gitlab-runner-downloads/latest/binaries/gitlab-runner-darwin-amd64"
      ```
 
    - For Apple Silicon-based systems:
 
      ```shell
-     sudo curl --output /usr/local/bin/gitlab-runner "https://gitlab-runner-downloads.s3.amazonaws.com/latest/binaries/gitlab-runner-darwin-arm64"
+     sudo curl --output /usr/local/bin/gitlab-runner "https://s3.dualstack.us-east-1.amazonaws.com/gitlab-runner-downloads/latest/binaries/gitlab-runner-darwin-arm64"
      ```
 
    You can download a binary for every available version as described in
@@ -31,11 +37,10 @@ GitLab Runner can be installed and updated on macOS.
    sudo chmod +x /usr/local/bin/gitlab-runner
    ```
 
-1. As the user who will run the runners:
+1. In the user account where you will run the GitLab Runner application:
 
-   1. [Register a runner](../register/index.md). When you build iOS or macOS applications on macOS, use
-      [the shell executor](../executors/shell.md). Jobs will run directly on the host and use
-      the identity of the logged-in user. The jobs will not run in a container, which is less secure than using container executors.
+   1. [Register a runner](../register/index.md) configuration. Choose
+      the [shell executor](../executors/shell.md) during the registration process. When you build iOS or macOS applications on macOS, jobs run directly on the host, and use the identity of the authenticated user. The jobs do not run in a container, which is less secure than using container executors.
       For details, see the [security implications documentation](../security/index.md#usage-of-shell-executor).
 
    1. Open a terminal and switch to the current user.
@@ -52,9 +57,13 @@ GitLab Runner can be installed and updated on macOS.
       gitlab-runner start
       ```
 
+   See the [troubleshooting section](#macos-troubleshooting) for details on resolving potential errors when running these commands.
+
 1. Reboot your system.
 
 If you followed these instructions, the GitLab Runner configuration file (`config.toml`) is in `/Users/<username>/.gitlab-runner/`. [Learn more about configuring runners](../configuration/advanced-configuration.md).
+
+For more information, see the [glossary](../index.md#glossary).
 
 ## Limitations on macOS
 
@@ -110,7 +119,7 @@ You can check the status of the `credential.helper` with:
 git config credential.helper
 ```
 
-## Update GitLab Runner
+## Upgrade GitLab Runner
 
 1. Stop the service:
 
@@ -123,13 +132,13 @@ git config credential.helper
    - For Intel-based systems:
 
      ```shell
-     sudo curl -o /usr/local/bin/gitlab-runner "https://gitlab-runner-downloads.s3.amazonaws.com/latest/binaries/gitlab-runner-darwin-amd64"
+     sudo curl -o /usr/local/bin/gitlab-runner "https://s3.dualstack.us-east-1.amazonaws.com/gitlab-runner-downloads/latest/binaries/gitlab-runner-darwin-amd64"
      ```
 
    - For Apple Silicon-based systems:
 
      ```shell
-     sudo curl -o /usr/local/bin/gitlab-runner "https://gitlab-runner-downloads.s3.amazonaws.com/latest/binaries/gitlab-runner-darwin-arm64"
+     sudo curl -o /usr/local/bin/gitlab-runner "https://s3.dualstack.us-east-1.amazonaws.com/gitlab-runner-downloads/latest/binaries/gitlab-runner-darwin-arm64"
      ```
 
    You can download a binary for every available version as described in
@@ -146,9 +155,6 @@ git config credential.helper
    ```shell
    gitlab-runner start
    ```
-
-Make sure that you read the [FAQ](../faq/index.md) section which describes
-some of the most common problems with GitLab Runner.
 
 ## Upgrade the service file
 
@@ -215,6 +221,23 @@ user and want access to the signing certificates installed by that user for code
 
 The following relate to troubleshooting on macOS.
 
+### `killed: 9`
+
+On Apple Silicon-based systems, you might encounter this error when running the `gitlab-runner install`, `gitlab-runner start`, or `gitlab-runner register` commands.
+
+To resolve these errors, ensure that the directories specified in `~/Library/LaunchAgents/gitlab-runner.plist` values `StandardOutPath` and `StandardErrorPath` are writable.
+
+In the following example, the `/Users/USERNAME/Library/LaunchAgents/gitlab-runner.plist` file has been edited to include a new writable directory, `gitlab-runner-log`, for the log files.
+
+```xml
+ <key>StandardErrorPath</key>
+  <string>/Users/USERNAME/gitlab-runner-log/gitlab-runner.err.log</string>
+ <key>StandardOutPath</key>
+  <string>/Users/USERNAME/gitlab-runner-log/gitlab-runner.out.log</string>
+</dict>
+
+```
+
 ### `"launchctl" failed: exit status 112, Could not find domain for`
 
 This message may occur when you try to install GitLab Runner on macOS. Make sure
@@ -256,6 +279,8 @@ causes to why this happens:
    Then you can verify that `~/Library/LaunchAgents/gitlab-runner.plist` has
    `SessionCreate` set to `false`.
 
+<!-- markdownlint-disable line-length -->
+
 ### `fatal: unable to access 'https://path:3000/user/repo.git/': Failed to connect to path port 3000: Operation timed out` error in the job
 
 If one of the jobs fails with this error, make sure the runner can connect to your GitLab instance. The connection could be blocked by things like:
@@ -264,6 +289,20 @@ If one of the jobs fails with this error, make sure the runner can connect to yo
 - proxies
 - permissions
 - routing configurations
+
+### `FATAL: Failed to start gitlab-runner: exit status 134` on `gitlab-runner start` command
+
+This error indicates that the GitLab Runner service is not installed properly.
+Run the following commands to resolve the error:
+
+```shell
+gitlab-runner uninstall
+gitlab-runner install
+gitlab-runner start
+```
+
+If the error persists, do a graphical login. A graphical login bootstraps the `LaunchAgent`, which is required to launch the service.
+For more details, see [Limitations on macOS](osx.md#limitations-on-macos).
 
 ### `FATAL: Failed to start gitlab-runner: "launchctl" failed with stderr: Load failed: 5: Input/output error` on `gitlab-runner start` command
 
@@ -277,6 +316,8 @@ If this error is encountered when running the `gitlab-runner start` command, ens
 ```
 
 If the directories do not exist, create them and ensure that the runner service user has appropriate permissions to read and write to them.
+
+<!-- markdownlint-enable line-length -->
 
 ### `ERROR: Error on fetching TLS Data from API response... error  error=couldn't build CA Chain`
 

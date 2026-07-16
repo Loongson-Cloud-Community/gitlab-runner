@@ -4,7 +4,11 @@ group: Runner
 info: To determine the technical writer assigned to the Stage/Group associated with this page, see https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
 ---
 
-# Speed up job execution **(FREE ALL)**
+# Speed up job execution
+
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** GitLab.com, Self-managed
 
 You can improve performance of your jobs by caching your images and dependencies.
 
@@ -25,17 +29,17 @@ to proxy container images.
 ### Docker Hub Registry mirror
 
 You can also speed up the time it takes for your jobs to access container images by mirroring Docker Hub.
-This results in the [Registry as a pull through cache](https://docs.docker.com/registry/recipes/mirror/).
+This results in the [Registry as a pull through cache](https://docs.docker.com/docker-hub/mirror/).
 In addition to speeding up job execution, a mirror can make your infrastructure
 more resilient to Docker Hub outages and Docker Hub rate limits.
 
-When the Docker daemon is [configured to use the mirror](https://docs.docker.com/registry/recipes/mirror/#configure-the-docker-daemon)
+When the Docker daemon is [configured to use the mirror](https://docs.docker.com/docker-hub/mirror/#configure-the-docker-daemon)
 it automatically checks for the image on your running instance of the mirror. If it's not available, it
 pulls the image from the public Docker registry and stores it locally before handing it back to you.
 
 The next request for the same image pulls from your local registry.
 
-More detail on how it works can be found [here](https://docs.docker.com/registry/recipes/mirror/#how-does-it-work).
+More detail on how it works can be found [here](https://docs.docker.com/docker-hub/mirror/#how-does-it-work).
 
 #### Use a Docker Hub Registry mirror
 
@@ -56,7 +60,7 @@ To create a Docker Hub Registry mirror:
    You can modify the port number (`6000`) to expose the registry on a
    different port. This will start the server with `http`. If you want
    to turn on TLS (`https`) follow the
-   [official documentation](https://docs.docker.com/registry/configuration/#tls).
+   [official documentation](https://distribution.github.io/distribution/about/configuration/#tls).
 
 1. Check the IP address of the server:
 
@@ -106,7 +110,7 @@ To use AWS S3 as a distributed cache,
 to the S3 location and provide credentials for connecting.
 Make sure the runner has a network path to the S3 endpoint.
 
-If you use a private subnet with a NAT gateway, to save cost on data transfers you can enable an S3 VPC endpoint.  
+If you use a private subnet with a NAT gateway, to save cost on data transfers you can enable an S3 VPC endpoint.
 
 ### Use MinIO
 

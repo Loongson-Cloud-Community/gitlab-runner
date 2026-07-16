@@ -5,6 +5,7 @@ package common
 import (
 	"testing"
 
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"gitlab.com/gitlab-org/gitlab-runner/common/buildlogger"
 )
@@ -56,21 +57,23 @@ var allowedImageTestCases = []allowedImageTestCase{
 }
 
 func TestVerifyAllowedImage(t *testing.T) {
-	logger := buildlogger.Logger{}
+	logger := buildlogger.New(nil, logrus.WithFields(logrus.Fields{}), buildlogger.Options{})
 
 	for _, test := range allowedImageTestCases {
-		options := VerifyAllowedImageOptions{
-			Image:          test.image,
-			OptionName:     "",
-			AllowedImages:  test.allowedImages,
-			InternalImages: test.internalImages,
-		}
-		err := VerifyAllowedImage(options, logger)
+		t.Run(test.image, func(t *testing.T) {
+			options := VerifyAllowedImageOptions{
+				Image:          test.image,
+				OptionName:     "",
+				AllowedImages:  test.allowedImages,
+				InternalImages: test.internalImages,
+			}
+			err := VerifyAllowedImage(options, logger)
 
-		if test.expectedAllowed {
-			assert.NoError(t, err, "%q must be allowed by %q", test.image, test.allowedImages)
-		} else {
-			assert.Error(t, err, "%q must not be allowed by %q", test.image, test.allowedImages)
-		}
+			if test.expectedAllowed {
+				assert.NoError(t, err, "%q must be allowed by %q", test.image, test.allowedImages)
+			} else {
+				assert.Error(t, err, "%q must not be allowed by %q", test.image, test.allowedImages)
+			}
+		})
 	}
 }

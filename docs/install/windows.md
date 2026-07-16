@@ -4,7 +4,11 @@ group: Runner
 info: To determine the technical writer assigned to the Stage/Group associated with this page, see https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
 ---
 
-# Install GitLab Runner on Windows **(FREE ALL)**
+# Install GitLab Runner on Windows
+
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** GitLab.com, Self-managed
 
 To install and run GitLab Runner on Windows you need:
 
@@ -18,13 +22,13 @@ WARNING:
 With GitLab Runner 10, the executable was renamed to `gitlab-runner`.
 
 1. Create a folder somewhere in your system, ex.: `C:\GitLab-Runner`.
-1. Download the binary for [64-bit](https://gitlab-runner-downloads.s3.amazonaws.com/latest/binaries/gitlab-runner-windows-amd64.exe) or [32-bit](https://gitlab-runner-downloads.s3.amazonaws.com/latest/binaries/gitlab-runner-windows-386.exe) and put it into the folder you
+1. Download the binary for [64-bit](https://s3.dualstack.us-east-1.amazonaws.com/gitlab-runner-downloads/latest/binaries/gitlab-runner-windows-amd64.exe) or [32-bit](https://s3.dualstack.us-east-1.amazonaws.com/gitlab-runner-downloads/latest/binaries/gitlab-runner-windows-386.exe) and put it into the folder you
    created. The following assumes you have renamed the binary to `gitlab-runner.exe` (optional).
    You can download a binary for every available version as described in
    [Bleeding Edge - download any other tagged release](bleeding-edge.md#download-any-other-tagged-release).
 1. Make sure to restrict the `Write` permissions on the GitLab Runner directory and executable.
    If you do not set these permissions, regular users can replace the executable with their own and run arbitrary code with elevated privileges.
-1. Run an [elevated command prompt](https://learn.microsoft.com/en-us/powershell/scripting/windows-powershell/starting-windows-powershell?view=powershell-7.3#with-administrative-privileges-run-as-administrator):
+1. Run an [elevated command prompt](https://learn.microsoft.com/en-us/powershell/scripting/windows-powershell/starting-windows-powershell?view=powershell-7.4#with-administrative-privileges-run-as-administrator):
 1. [Register a runner](../register/index.md).
 1. Install GitLab Runner as a service and start it. You can either run the service
    using the Built-in System Account (recommended) or using a user account.
@@ -59,16 +63,16 @@ With GitLab Runner 10, the executable was renamed to `gitlab-runner`.
 Voila! Runner is installed, running, and will start again after each system reboot.
 Logs are stored in Windows Event Log.
 
-## Update
+## Upgrade
 
-1. Stop the service (you need an [elevated command prompt](https://learn.microsoft.com/en-us/powershell/scripting/windows-powershell/starting-windows-powershell?view=powershell-7.3#with-administrative-privileges-run-as-administrator) as before):
+1. Stop the service (you need an [elevated command prompt](https://learn.microsoft.com/en-us/powershell/scripting/windows-powershell/starting-windows-powershell?view=powershell-7.4#with-administrative-privileges-run-as-administrator) as before):
 
    ```powershell
    cd C:\GitLab-Runner
    .\gitlab-runner.exe stop
    ```
 
-1. Download the binary for [64-bit](https://gitlab-runner-downloads.s3.amazonaws.com/latest/binaries/gitlab-runner-windows-amd64.exe) or [32-bit](https://gitlab-runner-downloads.s3.amazonaws.com/latest/binaries/gitlab-runner-windows-386.exe) and replace runner's executable.
+1. Download the binary for [64-bit](https://s3.dualstack.us-east-1.amazonaws.com/gitlab-runner-downloads/latest/binaries/gitlab-runner-windows-amd64.exe) or [32-bit](https://s3.dualstack.us-east-1.amazonaws.com/gitlab-runner-downloads/latest/binaries/gitlab-runner-windows-386.exe) and replace runner's executable.
    You can download a binary for every available version as described in
    [Bleeding Edge - download any other tagged release](bleeding-edge.md#download-any-other-tagged-release).
 
@@ -80,7 +84,7 @@ Logs are stored in Windows Event Log.
 
 ## Uninstall
 
-From an [elevated command prompt](https://learn.microsoft.com/en-us/powershell/scripting/windows-powershell/starting-windows-powershell?view=powershell-7.3#with-administrative-privileges-run-as-administrator):
+From an [elevated command prompt](https://learn.microsoft.com/en-us/powershell/scripting/windows-powershell/starting-windows-powershell?view=powershell-7.4#with-administrative-privileges-run-as-administrator):
 
 ```powershell
 cd C:\GitLab-Runner
@@ -95,9 +99,10 @@ rmdir /s GitLab-Runner
 Make sure that you read the [FAQ](../faq/index.md) section which describes
 some of the most common problems with GitLab Runner.
 
-If you encounter an error like _The account name is invalid_ try to add `.\` before the username:
+If you encounter an error like _The account name is invalid_, try:
 
 ```powershell
+# Add \. before the username
 .\gitlab-runner.exe install --user ".\ENTER-YOUR-USERNAME" --password "ENTER-YOUR-PASSWORD"
 ```
 
@@ -151,6 +156,8 @@ The [NTFSSecurity](https://github.com/raandree/NTFSSecurity) PowerShell module p
 a *Remove-Item2* method which supports long paths. GitLab Runner will
 detect it if it is available and automatically make use of it.
 
+<!-- markdownlint-disable line-length -->
+
 ### I can't run Windows BASH scripts; I'm getting `The system cannot find the batch label specified - buildscript`
 
 You need to prepend `call` to your Batch file line in `.gitlab-ci.yml` so that it looks like `call C:\path\to\test.bat`. Here
@@ -162,6 +169,8 @@ before_script:
 ```
 
 Additional info can be found under issue [#1025](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/1025).
+
+<!-- markdownlint-enable line-length -->
 
 ### How can I get colored output on the web terminal?
 
@@ -273,7 +282,7 @@ functions. While `exit 1` will mark a job as failed, `return 1` will **not**.
 
 ### Job marked as success and terminated midway using Kubernetes executor
 
-Please see [Job execution](../executors/kubernetes.md#job-execution).
+Please see [Job execution](../executors/kubernetes/index.md#job-execution).
 
 ### Docker executor: `unsupported Windows Version`
 

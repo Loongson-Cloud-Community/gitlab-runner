@@ -4,38 +4,29 @@ group: Runner
 info: To determine the technical writer assigned to the Stage/Group associated with this page, see https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
 ---
 
-# Run GitLab Runner in a container **(FREE ALL)**
+# Run GitLab Runner in a container
 
-This is how you can run GitLab Runner inside a Docker container.
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** GitLab.com, Self-managed
 
-## Docker Engine version compatibility
+This page explains how to run GitLab Runner inside a Docker container.
 
-In general, the version of Docker Engine and the version of the GitLab Runner container image
-do not have to match. The GitLab Runner images should be backwards and forwards compatible.
-However, to ensure you have the latest features and security updates,
-you should always use the latest stable [Docker Engine version](https://docs.docker.com/engine/release-notes/24.0/).
+GitLab Runner Docker images are based on [Ubuntu or Alpine Linux](#docker-images).
+They are wrappers around the standard `gitlab-runner` command, like if you installed
+GitLab Runner directly on the host.
 
-## General GitLab Runner Docker image usage
+This setup delegates full control over the Docker daemon to each GitLab Runner container.
+The effect is that isolation guarantees break if you run GitLab Runner inside a Docker daemon
+that also runs other payloads.
 
-GitLab Runner Docker images (based on [Ubuntu or Alpine Linux](#docker-images))
-are designed as wrappers around the standard `gitlab-runner` command, like if
-GitLab Runner was installed directly on the host.
+In this setup, every GitLab Runner command you run has a `docker run` equivalent, like this:
 
-The general rule is that every GitLab Runner command that normally would be executed
-as:
+- Runner command: `gitlab-runner <runner command and options...>`
+- Docker command: `docker run <chosen docker options...> gitlab/gitlab-runner <runner command and options...>`
 
-```shell
-gitlab-runner <runner command and options...>
-```
-
-can be executed with:
-
-```shell
-docker run <chosen docker options...> gitlab/gitlab-runner <runner command and options...>
-```
-
-For example, getting the top-level help information for GitLab Runner command could be
-executed as:
+For example, to get the top-level help information for GitLab Runner, replace the `gitlab-runner` part
+of the command with `docker run [docker options] gitlab/gitlab-runner`, like this:
 
 ```shell
 docker run --rm -t -i gitlab/gitlab-runner --help
@@ -52,50 +43,64 @@ VERSION:
 (...)
 ```
 
-In short, the `gitlab-runner` part of the command is replaced with
-`docker run [docker options] gitlab/gitlab-runner`, while the rest of the
-command stays as it is described in the [register documentation](../register/index.md).
-The only difference is that the `gitlab-runner` command is executed inside of a
-Docker container.
+The rest of the command stays as described in the [register documentation](../register/index.md).
+The only difference is that the `gitlab-runner` command runs in a Docker container.
+
+## Docker Engine version compatibility
+
+The versions for the Docker Engine and GitLab Runner container image
+do not have to match. The GitLab Runner images are backwards and forwards compatible.
+To ensure you have the latest features and security updates,
+you should always use the latest stable [Docker Engine version](https://docs.docker.com/engine/release-notes/24.0/).
 
 ## Install the Docker image and start the container
 
-Before you begin, ensure [Docker is installed](https://docs.docker.com/get-docker/).
+Prerequisites:
 
-To run `gitlab-runner` inside a Docker container, you need to make sure that the configuration is not lost when the container is restarted. To do this, there are two options, which are described below.
+- You have [installed Docker](https://docs.docker.com/get-docker/).
+- You have read the [FAQ](../faq/index.md) to learn about common problems in GitLab Runner.
 
-Make sure that you read the [FAQ](../faq/index.md) section which describes some of the most common problems with GitLab Runner.
+1. When you run `gitlab-runner` in a Docker container, ensure the configuration is not lost when you
+   restart the container. Mount a permanent volume on which the configuration will reside, in either:
 
-- If you are using a [`session_server`](../configuration/advanced-configuration.md), you also
-need to expose port `8093` by adding `-p 8093:8093` to your `docker run` command.
-- If you want to use the Docker Machine executor for autoscaling feature, you also need to mount Docker Machine
-  storage path: `/root/.docker/machine`:
+   - [A local system volume](#from-a-local-system-volume)
+   - [A Docker volume](#from-a-docker-volume)
 
-  - by adding `-v /srv/gitlab-runner/docker-machine-config:/root/.docker/machine` for system volume mounts
-  - by adding `-v docker-machine-config:/root/.docker/machine` for Docker named volumes
+1. Optional. If using a [`session_server`](../configuration/advanced-configuration.md), expose port `8093`
+   by adding `-p 8093:8093` to your `docker run` commands.
+1. Optional. To use the Docker Machine executor for autoscaling, mount the Docker Machine
+   storage path (`/root/.docker/machine`) by adding a volume mount to your `docker run` commands:
 
-NOTE:
-This setup delegates full control over the Docker daemon to each GitLab Runner container.
-The effect is that isolation guarantees break if you run GitLab Runner inside a Docker daemon
-that also runs other payloads.
+   - For system volume mounts, add `-v /srv/gitlab-runner/docker-machine-config:/root/.docker/machine`
+   - For Docker named volumes, add `-v docker-machine-config:/root/.docker/machine`
 
-### Option 1: Use local system volume mounts to start the Runner container
+1. [Register a new runner](../register/index.md). The GitLab Runner container must be registered to pick up jobs.
 
-This example uses the local system for the configuration volume that is mounted into the `gitlab-runner` container. This volume is used for configs and other resources.
+Some available configuration options include:
 
-```shell
-docker run -d --name gitlab-runner --restart always \
-  -v /srv/gitlab-runner/config:/etc/gitlab-runner \
-  -v /var/run/docker.sock:/var/run/docker.sock \
-  gitlab/gitlab-runner:latest
-```
+- Set the container's time zone with the flag `--env TZ=<TIMEZONE>`.
+  [See a list of available time zones](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones).
+- For a [FIPS compliant GitLab Runner](index.md#fips-compliant-gitlab-runner) image, based on
+  `redhat/ubi9-micro`, use the `gitlab/gitlab-runner:ubi-fips` tags.
+- [Install trusted SSL server certificates](#install-trusted-ssl-server-certificates).
 
-NOTE:
-On macOS, `/srv` does not exist by default. You can create `/private/srv` or use another private directory.
+### From a local system volume
 
-### Option 2: Use Docker volumes to start the Runner container
+To use your local system for the configuration volume and other resources mounted into the `gitlab-runner` container:
 
-In this example, you can use a configuration container to mount your custom data volume.
+1. Optional. In MacOS systems, `/srv` does not exist by default. Create `/private/srv`, or another private directory, for setup.
+1. Run this command, modifying it as needed:
+
+   ```shell
+   docker run -d --name gitlab-runner --restart always \
+     -v /srv/gitlab-runner/config:/etc/gitlab-runner \
+     -v /var/run/docker.sock:/var/run/docker.sock \
+     gitlab/gitlab-runner:latest
+   ```
+
+### From a Docker volume
+
+To use a configuration container to mount your custom data volume:
 
 1. Create the Docker volume:
 
@@ -103,76 +108,59 @@ In this example, you can use a configuration container to mount your custom data
    docker volume create gitlab-runner-config
    ```
 
-1. Start the GitLab Runner container using the volume we just created:
+1. Start the GitLab Runner container using the volume you just created:
 
    ```shell
    docker run -d --name gitlab-runner --restart always \
-       -v /var/run/docker.sock:/var/run/docker.sock \
-       -v gitlab-runner-config:/etc/gitlab-runner \
-       gitlab/gitlab-runner:latest
+     -v /var/run/docker.sock:/var/run/docker.sock \
+     -v gitlab-runner-config:/etc/gitlab-runner \
+     gitlab/gitlab-runner:latest
    ```
 
-NOTE:
-To set the container's timezone, in the `docker run` command, use the flag `--env TZ=<TIMEZONE>`. [View a list of available time zones](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones).
+## Update runner configuration
 
-NOTE:
-For a [FIPS compliant GitLab Runner](index.md#fips-compliant-gitlab-runner) image, based on `redhat/ubi8-minimal`, use the `gitlab/gitlab-runner:ubi-fips` tags.
+After you [change the runner configuration](../configuration/advanced-configuration.md) in `config.toml`,
+apply your changes by restarting the runner with `gitlab-runner restart`.
 
-### Register the runner
+## Upgrade runner version
 
-The final step is to [register a new runner](../register/index.md). The GitLab Runner container doesn't pick up any jobs until it's registered.
+Prerequisites:
 
-## Update configuration
+- You must use the same method for mounting your data volume as you did originally
+  (`-v /srv/gitlab-runner/config:/etc/gitlab-runner` or `-v gitlab-runner-config:/etc/gitlab-runner`).
 
-If you change the configuration in `config.toml`, you might need to restart the runner to apply the change.
-The `config.toml` is the configuration file that you use to [configure runners](../configuration/advanced-configuration.md),
-and is created when you register a runner.
+1. Pull the latest version (or a specific tag):
 
-You should restart the whole container instead of using `gitlab-runner restart`:
+   ```shell
+   docker pull gitlab/gitlab-runner:latest
+   ```
 
-```shell
-docker restart gitlab-runner
-```
+1. Stop and remove the existing container:
 
-## Upgrade version
+   ```shell
+   docker stop gitlab-runner && docker rm gitlab-runner
+   ```
 
-Pull the latest version (or a specific tag):
+1. Start the container as you did originally:
 
-```shell
-docker pull gitlab/gitlab-runner:latest
-```
+   ```shell
+   docker run -d --name gitlab-runner --restart always \
+     -v /var/run/docker.sock:/var/run/docker.sock \
+     -v /srv/gitlab-runner/config:/etc/gitlab-runner \
+     gitlab/gitlab-runner:latest
+   ```
 
-Stop and remove the existing container:
+## View runner logs
 
-```shell
-docker stop gitlab-runner && docker rm gitlab-runner
-```
+Log file locations depend on how you start a runner. When you start it as a:
 
-Start the container as you did originally:
+- **Foreground task**, either as a locally installed binary or in a Docker container,
+  the logs print to `stdout`.
+- **System service**, like with `systemd`, the logs are available in the system logging mechanism, like Syslog.
+- **Docker-based service**, use the `docker logs` command, as the `gitlab-runner ...` command is
+  the main process of the container.
 
-```shell
-docker run -d --name gitlab-runner --restart always \
-  -v /var/run/docker.sock:/var/run/docker.sock \
-  -v /srv/gitlab-runner/config:/etc/gitlab-runner \
-  gitlab/gitlab-runner:latest
-```
-
-NOTE:
-You need to use the same method for mounting your data volume as you
-did originally (`-v /srv/gitlab-runner/config:/etc/gitlab-runner` or
-`--volumes-from gitlab-runner-config`).
-
-## Reading GitLab Runner logs
-
-When GitLab Runner is started as a foreground task (whether it's a locally installed binary or
-inside of a Docker Container), the logs are printed to the standard output. When
-GitLab Runner is started as a system service (for example, with Systemd), the logs are in most
-cases logged through Syslog or other system logging mechanism.
-
-With GitLab Runner started as a Docker based service, since the `gitlab-runner ...` command is
-the main process of the container, the logs can be read using the `docker logs` command.
-
-For example, if GitLab Runner was started with the following command:
+For example, if you start a container with this command, its name is set to `gitlab-runner`:
 
 ```shell
 docker run -d --name gitlab-runner --restart always \
@@ -181,47 +169,49 @@ docker run -d --name gitlab-runner --restart always \
   gitlab/gitlab-runner:latest
 ```
 
-you may get the logs with:
+To view its logs, run this command, replacing `gitlab-runner` with your container name:
 
 ```shell
 docker logs gitlab-runner
 ```
 
-where `gitlab-runner` is the name of the container, set with `--name gitlab-runner` by
-the first command.
+For more information about handling container logs, see
+[`docker container logs`](https://docs.docker.com/reference/cli/docker/container/logs/) in the Docker documentation.
 
-You may find more information about handling container logs at the
-[Docker documentation page](https://docs.docker.com/engine/reference/commandline/logs/).
+## Install trusted SSL server certificates
 
-## Installing trusted SSL server certificates
+If your GitLab CI/CD server uses self-signed SSL certificates, make sure your
+runner container trusts the GitLab CI server certificate. This prevents communication failures.
 
-If your GitLab CI server is using self-signed SSL certificates then you should
-make sure the GitLab CI server certificate is trusted by the GitLab Runner
-container for them to be able to talk to each other.
+Prerequisites:
 
-The `gitlab/gitlab-runner` image is configured to look for the trusted SSL
-certificates at `/etc/gitlab-runner/certs/ca.crt`, this can however be changed using the
-`-e "CA_CERTIFICATES_PATH=/DIR/CERT"` configuration option.
+- Your `ca.crt` file should contain the root certificates of all the servers you
+  want GitLab Runner to trust.
 
-Copy the `ca.crt` file into the `certs` directory on the data volume (or container).
-The `ca.crt` file should contain the root certificates of all the servers you
-want GitLab Runner to trust. The GitLab Runner container imports the `ca.crt` file on startup so if
-your container is already running you may need to restart it for the changes to take effect.
+1. Optional. The `gitlab/gitlab-runner` image looks for trusted SSL certificates in `/etc/gitlab-runner/certs/ca.crt`.
+   To change this behavior, use the `-e "CA_CERTIFICATES_PATH=/DIR/CERT"` configuration option.
+1. Copy your `ca.crt` file into the `certs` directory on the data volume (or container).
+1. Optional. If your container is already running, restart it to import the `ca.crt` file on startup.
 
 ## Docker images
 
-The following multi-platform Docker images are available:
+In GitLab Runner 16.1, the Docker image based on Alpine uses Alpine 3.18. These multi-platform Docker images are available:
 
-- `gitlab/gitlab-runner:latest` based on Ubuntu.
-- `gitlab/gitlab-runner:alpine` based on Alpine with much a smaller footprint
-  (~160/350 MB Ubuntu vs ~45/130 MB Alpine compressed/decompressed).
+- `gitlab/gitlab-runner:latest` based on Ubuntu, approximately 800 MB.
+- `gitlab/gitlab-runner:alpine` based on Alpine, approximately 460 MB.
 
-See [GitLab Runner](https://gitlab.com/gitlab-org/gitlab-runner/tree/main/dockerfiles)
+See the [GitLab Runner](https://gitlab.com/gitlab-org/gitlab-runner/tree/main/dockerfiles)
 source for possible build instructions for both Ubuntu and Alpine images.
 
-### Creating a GitLab Runner Docker image
+### Create a runner Docker image
 
-As of GitLab Runner 16.1, the GitLab Runner Docker image based on Alpine uses Alpine 3.18.2. However, you can upgrade the image's OS before it is available in the GitLab repositories.
+You can upgrade your image's operating system before the update is available in the GitLab repositories.
+
+Prerequisites:
+
+- You are not using the IBM Z image, as it does not contain the `docker-machine` dependency. This image is
+  not maintained for the Linux s390x or Linux ppc64le platforms. For the current status, see
+  [issue 26551](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/26551).
 
 To build a `gitlab-runner` Docker image for the latest Alpine version:
 
@@ -239,35 +229,45 @@ To build a `gitlab-runner` Docker image for the latest Alpine version:
 1. Create an upgraded `gitlab-runner` image.
 
    ```shell
-   GITLAB_RUNNER_IMAGE_TYPE=gitlab-runner GITLAB_RUNNER_IMAGE_TAG=alpine-v16.1.0 docker build -t $GITLAB_RUNNER_IMAGE_TYPE:$GITLAB_RUNNER_IMAGE_TAG --build-arg GITLAB_RUNNER_IMAGE_TYPE=$GITLAB_RUNNER_IMAGE_TYPE --build-arg GITLAB_RUNNER_IMAGE_TAG=$GITLAB_RUNNER_IMAGE_TAG -f alpine-upgrade/Dockerfile alpine-upgrade
-
+   GITLAB_RUNNER_IMAGE_TYPE=gitlab-runner \
+   GITLAB_RUNNER_IMAGE_TAG=alpine-v17.5.0 \
+   docker build -t $GITLAB_RUNNER_IMAGE_TYPE:$GITLAB_RUNNER_IMAGE_TAG \
+     --build-arg GITLAB_RUNNER_IMAGE_TYPE=$GITLAB_RUNNER_IMAGE_TYPE \
+     --build-arg GITLAB_RUNNER_IMAGE_TAG=$GITLAB_RUNNER_IMAGE_TAG \
+     -f alpine-upgrade/Dockerfile alpine-upgrade
    ```
 
 1. Create an upgraded `gitlab-runner-helper` image.
 
    ```shell
-   GITLAB_RUNNER_IMAGE_TYPE=gitlab-runner-helper GITLAB_RUNNER_IMAGE_TAG=x86_64-v16.1.0 docker build -t $GITLAB_RUNNER_IMAGE_TYPE:$GITLAB_RUNNER_IMAGE_TAG --build-arg GITLAB_RUNNER_IMAGE_TYPE=$GITLAB_RUNNER_IMAGE_TYPE --build-arg GITLAB_RUNNER_IMAGE_TAG=$GITLAB_RUNNER_IMAGE_TAG -f alpine-upgrade/Dockerfile alpine-upgrade
+   GITLAB_RUNNER_IMAGE_TYPE=gitlab-runner-helper \
+   GITLAB_RUNNER_IMAGE_TAG=x86_64-v17.5.0 \
+   docker build -t $GITLAB_RUNNER_IMAGE_TYPE:$GITLAB_RUNNER_IMAGE_TAG \
+     --build-arg GITLAB_RUNNER_IMAGE_TYPE=$GITLAB_RUNNER_IMAGE_TYPE \
+     --build-arg GITLAB_RUNNER_IMAGE_TAG=$GITLAB_RUNNER_IMAGE_TAG \
+     -f alpine-upgrade/Dockerfile alpine-upgrade
    ```
 
-NOTE:
-The IBM Z image does not contain the `docker-machine` dependency, as it is not yet maintained for the Linux s390x or Linux ppc64le
-platforms. See [issue](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/26551) for current status.
+## Use SELinux in your container
 
-## SELinux
+Some distributions, like CentOS, Red Hat, and Fedora use SELinux (Security-Enhanced Linux) by default to
+enhance the security of the underlying system.
 
-Some distributions (CentOS, Red Hat, Fedora) use SELinux by default to enhance the security of the underlying system.
+Use caution with this configuration.
 
-Special care must be taken when dealing with such a configuration.
+Prerequisites:
 
-1. If you want to use the [Docker executor](../executors/docker.md) to run builds in containers, you need access to `/var/run/docker.sock`.
-   However, if SELinux is in enforcing mode, you see a `Permission denied` error when you're accessing `/var/run/docker.sock`.
-   Install [selinux-dockersock](https://github.com/dpw/selinux-dockersock) to resolve this issue.
-1. Make sure that a persistent directory is created on host: `mkdir -p /srv/gitlab-runner/config`.
+- To use the [Docker executor](../executors/docker.md) to run builds in containers, runners need
+  access to `/var/run/docker.sock`.
+- If you use SELinux in enforcing mode, install [`selinux-dockersock`](https://github.com/dpw/selinux-dockersock)
+  to prevent a `Permission denied` error when a runner accesses `/var/run/docker.sock`.
+
+1. Create a persistent directory on the host: `mkdir -p /srv/gitlab-runner/config`.
 1. Run Docker with `:Z` on volumes:
 
-```shell
-docker run -d --name gitlab-runner --restart always \
-  -v /var/run/docker.sock:/var/run/docker.sock \
-  -v /srv/gitlab-runner/config:/etc/gitlab-runner:Z \
-  gitlab/gitlab-runner:latest
-```
+   ```shell
+   docker run -d --name gitlab-runner --restart always \
+     -v /var/run/docker.sock:/var/run/docker.sock \
+     -v /srv/gitlab-runner/config:/etc/gitlab-runner:Z \
+     gitlab/gitlab-runner:latest
+   ```

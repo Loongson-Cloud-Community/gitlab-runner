@@ -48,7 +48,7 @@ func getKubeClientConfig(
 	config *common.KubernetesConfig,
 	overwrites *overwrites,
 ) (kubeConfig *restclient.Config, err error) {
-	if len(config.Host) > 0 {
+	if config.Host != "" {
 		kubeConfig, err = getOutClusterClientConfig(config)
 	} else {
 		kubeConfig, err = guessClientConfig()
@@ -108,10 +108,50 @@ func loadDefaultKubectlConfig() (*restclient.Config, error) {
 	return clientcmd.NewDefaultClientConfig(*config, &clientcmd.ConfigOverrides{}).ClientConfig()
 }
 
-func closeKubeClient(client *kubernetes.Clientset) bool {
+func getContainerStatus(containerStatuses []api.ContainerStatus, containerName string) (api.ContainerStatus, bool) {
+	for i := range containerStatuses {
+		if containerStatuses[i].Name == containerName {
+			return containerStatuses[i], true
+		}
+	}
+	return api.ContainerStatus{}, false
+}
+
+func waitForRunningContainer(ctx context.Context, client kubernetes.Interface, timeoutSeconds int, namespace, pod, container string) error {
+	// kubeAPI: pods, watch, FF_KUBERNETES_HONOR_ENTRYPOINT=true,FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY=false
+	watcher, err := client.CoreV1().Pods(namespace).Watch(ctx, metav1.ListOptions{
+		FieldSelector:  "status.phase=Running,metadata.name=" + pod,
+		TimeoutSeconds: common.Int64Ptr(int64(timeoutSeconds)),
+	})
+	if err != nil {
+		return err
+	}
+	defer watcher.Stop()
+
+	for event := range watcher.ResultChan() {
+		pod, ok := event.Object.(*api.Pod)
+		if !ok {
+			return fmt.Errorf("event object is not a pod: %v", event.Object)
+		}
+
+		containerStatus, ok := getContainerStatus(pod.Status.ContainerStatuses, container)
+		if !ok {
+			return fmt.Errorf("container status for %q not found", container)
+		}
+
+		if running := containerStatus.State.Running; running != nil {
+			break
+		}
+	}
+
+	return nil
+}
+
+func closeKubeClient(client kubernetes.Interface) bool {
 	if client == nil {
 		return false
 	}
+	// kubeAPI: ignore
 	rest, ok := client.CoreV1().RESTClient().(*restclient.RESTClient)
 	if !ok || rest.Client == nil || rest.Client.Transport == nil {
 		return false
@@ -123,10 +163,19 @@ func closeKubeClient(client *kubernetes.Clientset) bool {
 	return false
 }
 
-func isRunning(pod *api.Pod) (bool, error) {
+func isRunning(pod *api.Pod, containers ...string) (bool, error) {
 	switch pod.Status.Phase {
 	case api.PodRunning:
-		return true, nil
+		var readyCount int
+		for _, c := range containers {
+			for _, cs := range pod.Status.ContainerStatuses {
+				if cs.Name == c && cs.Ready {
+					readyCount++
+				}
+			}
+		}
+
+		return readyCount == len(containers), nil
 	case api.PodSucceeded:
 		return false, fmt.Errorf("pod already succeeded before it begins running")
 	case api.PodFailed:
@@ -142,13 +191,14 @@ type podPhaseResponse struct {
 	err   error
 }
 
-func getPodPhase(ctx context.Context, c *kubernetes.Clientset, pod *api.Pod, out io.Writer) podPhaseResponse {
-	pod, err := c.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+func getPodPhase(ctx context.Context, client kubernetes.Interface, pod *api.Pod, out io.Writer, containers ...string) (pf podPhaseResponse) {
+	// kubeAPI: pods, get
+	pod, err := client.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 	if err != nil {
 		return podPhaseResponse{true, api.PodUnknown, err}
 	}
 
-	ready, err := isRunning(pod)
+	ready, err := isRunning(pod, containers...)
 	if err != nil || ready {
 		return podPhaseResponse{true, pod.Status.Phase, err}
 	}
@@ -158,6 +208,7 @@ func getPodPhase(ctx context.Context, c *kubernetes.Clientset, pod *api.Pod, out
 		if container.Ready {
 			continue
 		}
+
 		waiting := container.State.Waiting
 		if waiting == nil {
 			continue
@@ -165,11 +216,12 @@ func getPodPhase(ctx context.Context, c *kubernetes.Clientset, pod *api.Pod, out
 
 		switch waiting.Reason {
 		case "InvalidImageName":
-			err = &common.BuildError{Inner: fmt.Errorf("image pull failed: %s", waiting.Message)}
-			return podPhaseResponse{true, api.PodUnknown, err}
+			return podPhaseResponse{true, api.PodUnknown, &common.BuildError{
+				Inner: fmt.Errorf("image pull failed: %s", waiting.Message),
+			}}
 		case "ErrImagePull", "ImagePullBackOff":
 			msg := fmt.Sprintf("image pull failed: %s", waiting.Message)
-			imagePullErr := &pull.ImagePullError{Message: msg, Image: container.Image}
+			imagePullErr := &pull.ImagePullError{Message: msg, Container: container.Name, Image: container.Image}
 			return podPhaseResponse{
 				true,
 				api.PodUnknown,
@@ -203,11 +255,11 @@ func getPodPhase(ctx context.Context, c *kubernetes.Clientset, pod *api.Pod, out
 	return podPhaseResponse{false, pod.Status.Phase, nil}
 }
 
-func triggerPodPhaseCheck(ctx context.Context, c *kubernetes.Clientset, pod *api.Pod, out io.Writer) <-chan podPhaseResponse {
+func triggerPodPhaseCheck(ctx context.Context, c kubernetes.Interface, pod *api.Pod, out io.Writer, containers ...string) <-chan podPhaseResponse {
 	errc := make(chan podPhaseResponse)
 	go func() {
 		defer close(errc)
-		errc <- getPodPhase(ctx, c, pod, out)
+		errc <- getPodPhase(ctx, c, pod, out, containers...)
 	}()
 	return errc
 }
@@ -220,18 +272,20 @@ func triggerPodPhaseCheck(ctx context.Context, c *kubernetes.Clientset, pod *api
 // reached.
 // The timeout and polling values are configurable through KubernetesConfig
 // parameters.
+// The containers parameter is optional and can be used to wait for a specific containers' readiness
 func waitForPodRunning(
 	ctx context.Context,
-	c *kubernetes.Clientset,
+	c kubernetes.Interface,
 	pod *api.Pod,
 	out io.Writer,
 	config *common.KubernetesConfig,
+	containers ...string,
 ) (api.PodPhase, error) {
 	pollInterval := config.GetPollInterval()
 	pollAttempts := config.GetPollAttempts()
 	for i := 0; i <= pollAttempts; i++ {
 		select {
-		case r := <-triggerPodPhaseCheck(ctx, c, pod, out):
+		case r := <-triggerPodPhaseCheck(ctx, c, pod, out, containers...):
 			if !r.done {
 				time.Sleep(time.Duration(pollInterval) * time.Second)
 				continue
@@ -242,6 +296,60 @@ func waitForPodRunning(
 		}
 	}
 	return api.PodUnknown, errors.New("timed out waiting for pod to start")
+}
+
+func getPodLog(client kubernetes.Interface, pod *api.Pod) error {
+	count := int64(10)
+	podLogOptions := api.PodLogOptions{
+		Container: "helper",
+		Follow:    false,
+		TailLines: &count,
+	}
+
+	//nolint:gocritic
+	// kubeAPI: pods/log, get, FF_WAIT_FOR_POD_TO_BE_REACHABLE=true
+	req := client.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, &podLogOptions)
+	ctx := context.TODO()
+	podLogs, err := req.Stream(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to open log stream for %s: %v", pod.Name, err)
+	}
+	defer podLogs.Close()
+
+	return nil
+}
+
+func triggerPodAttachCheck(c kubernetes.Interface, pod *api.Pod) <-chan error {
+	errc := make(chan error)
+	go func() {
+		defer close(errc)
+		errc <- getPodLog(c, pod)
+	}()
+	return errc
+}
+
+func WaitForPodReachable(
+	ctx context.Context,
+	c kubernetes.Interface,
+	pod *api.Pod,
+	config *common.KubernetesConfig,
+) error {
+	pollInterval := config.GetPollInterval()
+	pollAttempts := config.GetPollAttempts()
+	for i := 0; i <= pollAttempts; i++ {
+		select {
+		case r := <-triggerPodAttachCheck(c, pod):
+			if r != nil {
+				time.Sleep(time.Duration(pollInterval) * time.Second)
+				continue
+			}
+
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return errors.New("timed out waiting for pod to become attachable")
 }
 
 // limits takes a string representing CPU, memory and ephemeralStorage limits,

@@ -12,20 +12,6 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 )
 
-func TestBash_CommandShellEscapesLegacy(t *testing.T) {
-	writer := &BashWriter{useNewEscape: false}
-	writer.Command("foo", "x&(y)")
-
-	assert.Equal(t, `$'foo' $'x&(y)'`+"\n", writer.String())
-}
-
-func TestBash_IfCmdShellEscapesLegacy(t *testing.T) {
-	writer := &BashWriter{useNewEscape: false}
-	writer.IfCmd("foo", "x&(y)")
-
-	assert.Equal(t, `if $'foo' $'x&(y)' >/dev/null 2>&1; then`+"\n", writer.String())
-}
-
 func TestBash_CommandShellEscapes(t *testing.T) {
 	tests := []struct {
 		command  string
@@ -50,7 +36,7 @@ func TestBash_CommandShellEscapes(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		writer := &BashWriter{useNewEscape: true}
+		writer := &BashWriter{}
 		writer.Command(tc.command, tc.args...)
 
 		assert.Equal(t, tc.expected, writer.String())
@@ -58,7 +44,7 @@ func TestBash_CommandShellEscapes(t *testing.T) {
 }
 
 func TestBash_IfCmdShellEscapes(t *testing.T) {
-	writer := &BashWriter{useNewEscape: true}
+	writer := &BashWriter{}
 	writer.IfCmd("foo", "x&(y)")
 
 	assert.Equal(t, "if foo $'x&(y)' >/dev/null 2>&1; then\n", writer.String())
@@ -222,7 +208,7 @@ func Test_BashWriter_Variable(t *testing.T) {
 		"tmp file var, absolute path": {
 			variable: common.JobVariable{Key: "KEY", Value: "/foo/bar/KEY2"},
 			writer:   BashWriter{TemporaryPath: "/foo/bar"},
-			want:     "export KEY=$'/foo/bar/KEY2'\n",
+			want:     "export KEY=/foo/bar/KEY2\n",
 		},
 		"regular var": {
 			variable: common.JobVariable{Key: "KEY", Value: "VALUE"},
@@ -237,4 +223,46 @@ func Test_BashWriter_Variable(t *testing.T) {
 			assert.Equal(t, tt.want, tt.writer.String())
 		})
 	}
+}
+
+func TestBashEntrypointCommand(t *testing.T) {
+	tests := map[string]struct {
+		probeFile       string
+		expectedCommand []string
+		shellType       common.ShellType
+	}{
+		"normal shell/no probe": {
+			shellType:       common.NormalShell,
+			expectedCommand: []string{"sh", "-c", "if [ -x /usr/local/bin/bash ]; then\n\texec /usr/local/bin/bash \nelif [ -x /usr/bin/bash ]; then\n\texec /usr/bin/bash \nelif [ -x /bin/bash ]; then\n\texec /bin/bash \nelif [ -x /usr/local/bin/sh ]; then\n\texec /usr/local/bin/sh \nelif [ -x /usr/bin/sh ]; then\n\texec /usr/bin/sh \nelif [ -x /bin/sh ]; then\n\texec /bin/sh \nelif [ -x /busybox/sh ]; then\n\texec /busybox/sh \nelse\n\techo shell not found\n\texit 1\nfi\n\n"},
+		},
+		"normal shell/with probe": {
+			shellType:       common.NormalShell,
+			probeFile:       "someFile",
+			expectedCommand: []string{"sh", "-c", ">'someFile'; if [ -x /usr/local/bin/bash ]; then\n\texec /usr/local/bin/bash \nelif [ -x /usr/bin/bash ]; then\n\texec /usr/bin/bash \nelif [ -x /bin/bash ]; then\n\texec /bin/bash \nelif [ -x /usr/local/bin/sh ]; then\n\texec /usr/local/bin/sh \nelif [ -x /usr/bin/sh ]; then\n\texec /usr/bin/sh \nelif [ -x /bin/sh ]; then\n\texec /bin/sh \nelif [ -x /busybox/sh ]; then\n\texec /busybox/sh \nelse\n\techo shell not found\n\texit 1\nfi\n\n"},
+		},
+		"login shell/no probe": {
+			shellType:       common.LoginShell,
+			expectedCommand: []string{"sh", "-c", "if [ -x /usr/local/bin/bash ]; then\n\texec /usr/local/bin/bash -l\nelif [ -x /usr/bin/bash ]; then\n\texec /usr/bin/bash -l\nelif [ -x /bin/bash ]; then\n\texec /bin/bash -l\nelif [ -x /usr/local/bin/sh ]; then\n\texec /usr/local/bin/sh -l\nelif [ -x /usr/bin/sh ]; then\n\texec /usr/bin/sh -l\nelif [ -x /bin/sh ]; then\n\texec /bin/sh -l\nelif [ -x /busybox/sh ]; then\n\texec /busybox/sh -l\nelse\n\techo shell not found\n\texit 1\nfi\n\n"},
+		},
+		"login shell/with probe": {
+			shellType:       common.LoginShell,
+			probeFile:       "someFile",
+			expectedCommand: []string{"sh", "-c", ">'someFile'; if [ -x /usr/local/bin/bash ]; then\n\texec /usr/local/bin/bash -l\nelif [ -x /usr/bin/bash ]; then\n\texec /usr/bin/bash -l\nelif [ -x /bin/bash ]; then\n\texec /bin/bash -l\nelif [ -x /usr/local/bin/sh ]; then\n\texec /usr/local/bin/sh -l\nelif [ -x /usr/bin/sh ]; then\n\texec /usr/bin/sh -l\nelif [ -x /bin/sh ]; then\n\texec /bin/sh -l\nelif [ -x /busybox/sh ]; then\n\texec /busybox/sh -l\nelse\n\techo shell not found\n\texit 1\nfi\n\n"},
+		},
+	}
+	for tn, tc := range tests {
+		t.Run(tn, func(t *testing.T) {
+			shell := common.GetShell("bash")
+			shellScriptInfo := common.ShellScriptInfo{Type: tc.shellType}
+
+			actualCommand := shell.GetEntrypointCommand(shellScriptInfo, tc.probeFile)
+			assert.Equal(t, tc.expectedCommand, actualCommand)
+		})
+	}
+}
+
+func TestBashGetGitCredHelperCommand(t *testing.T) {
+	shell := BashShell{}
+	actualCmd := shell.GetGitCredHelperCommand()
+	assert.Equal(t, bashGitCredHelperScript, actualCmd)
 }

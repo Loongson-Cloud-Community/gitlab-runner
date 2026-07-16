@@ -8,7 +8,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
-	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/trace"
 )
 
@@ -29,8 +28,6 @@ func RunBuildWithMasking(t *testing.T, config *common.RunnerConfig, setup BuildS
 		JobResponse: resp,
 		Runner:      config,
 	}
-
-	build.Runner.FeatureFlags = map[string]bool{featureflags.UseImprovedURLMasking: true}
 
 	build.Variables = append(
 		build.Variables,
@@ -71,6 +68,10 @@ func RunBuildWithMasking(t *testing.T, config *common.RunnerConfig, setup BuildS
 	assert.NotContains(t, string(contents), "x-amz-credential=foobar")
 	assert.Contains(t, string(contents), "x-amz-credential=[MASKED]")
 
-	assert.NotContains(t, string(contents), "glpat-abcdef mytoken:ghijklmno foobar-pqrstuvwxyz")
-	assert.Contains(t, string(contents), "glpat-[MASKED] mytoken:[MASKED] foobar-[MASKED]")
+	assert.NotContains(t, string(contents), "glpat-abcdef")
+	assert.NotContains(t, string(contents), "mytoken:ghijklmno")
+	assert.NotContains(t, string(contents), "foobar-pqrstuvwxyz")
+	assert.Contains(t, string(contents), "glpat-[MASKED]")
+	assert.Contains(t, string(contents), "mytoken:[MASKED]")
+	assert.Contains(t, string(contents), "foobar-[MASKED]")
 }

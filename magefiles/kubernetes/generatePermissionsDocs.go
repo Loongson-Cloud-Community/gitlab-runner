@@ -4,18 +4,18 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"text/template"
 
 	"github.com/samber/lo"
-	"golang.org/x/exp/slices"
 )
 
 const (
 	startPlaceholder = "<!-- k8s_api_permissions_list_start -->"
 	endPlaceholder   = "<!-- k8s_api_permissions_list_end -->"
-	docsFilePath     = "docs/executors/kubernetes.md"
+	docsFilePath     = "docs/executors/kubernetes/index.md"
 )
 
 var tableTemplate = fmt.Sprintf(` %s
@@ -69,8 +69,8 @@ func mergePermissions(permissions permissionsGroup) []permissionsRender {
 		}
 	})
 
-	slices.SortFunc(render, func(i, j permissionsRender) bool {
-		return strings.Compare(i.Resource, j.Resource) < 0
+	slices.SortFunc(render, func(i, j permissionsRender) int {
+		return strings.Compare(i.Resource, j.Resource)
 	})
 
 	return render

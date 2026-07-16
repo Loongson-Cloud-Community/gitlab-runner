@@ -4,9 +4,13 @@ group: Runner
 info: To determine the technical writer assigned to the Stage/Group associated with this page, see https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
 ---
 
-# The Custom executor **(FREE ALL)**
+# The Custom executor
 
-> [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/2885) in GitLab Runner 12.1
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** GitLab.com, Self-managed
+
+> - [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/2885) in GitLab Runner 12.1
 
 GitLab Runner provides the Custom executor for environments that it
 doesn't support natively. For example, LXD or Libvirt.
@@ -114,7 +118,7 @@ The stages run in the following sequence:
 
 ### Services
 
-> [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/4358) in GitLab Runner 13.6
+> - [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/4358) in GitLab Runner 13.6
 
 [Services](https://docs.gitlab.com/ee/ci/docker/using_docker_images.html#what-is-a-service) are exposed as a JSON array
 as `CUSTOM_ENV_CI_JOB_SERVICES`.
@@ -437,8 +441,7 @@ process and will not try to stop/kill anymore. If both these timeouts
 are reached during `config_exec`, `prepare_exec` or `run_exec` the build
 is marked as failed.
 
-As of [GitLab 13.1](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/1743)
-any child process that is spawned by the driver will also receive the
+Any child process that is spawned by the driver will also receive the
 graceful termination process explained above on UNIX based systems. This
 is achieved by having the main process set as a [process group](https://man7.org/linux/man-pages/man2/setpgid.2.html)
 which all the child processes belong too.

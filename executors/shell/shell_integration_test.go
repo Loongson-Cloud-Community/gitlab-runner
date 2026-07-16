@@ -20,7 +20,6 @@ import (
 	"github.com/hashicorp/go-version"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gitlab.com/gitlab-org/gitlab-runner/shells"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/buildtest"
@@ -29,6 +28,7 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/test"
 	"gitlab.com/gitlab-org/gitlab-runner/session"
+	"gitlab.com/gitlab-org/gitlab-runner/shells"
 	"gitlab.com/gitlab-org/gitlab-runner/shells/shellstest"
 )
 
@@ -157,14 +157,19 @@ func TestMultistepBuild(t *testing.T) {
 	failingReleaseBuild, err := common.GetRemoteFailingMultistepBuild("release")
 	require.NoError(t, err)
 
+	failingAfterScriptBuild, err := common.GetRemoteFailingMultistepBuild(common.StepNameAfterScript)
+	require.NoError(t, err)
+
 	tests := map[string]struct {
-		jobResponse    common.JobResponse
-		expectedOutput []string
-		unwantedOutput []string
-		errExpected    bool
+		jobResponse             common.JobResponse
+		afterScriptIgnoreErrors bool
+		expectedOutput          []string
+		unwantedOutput          []string
+		errExpected             bool
 	}{
 		"Successful build with release and after_script step": {
-			jobResponse: successfulBuild,
+			jobResponse:             successfulBuild,
+			afterScriptIgnoreErrors: true,
 			expectedOutput: []string{
 				"echo Hello World",
 				"echo Release",
@@ -173,7 +178,8 @@ func TestMultistepBuild(t *testing.T) {
 			errExpected: false,
 		},
 		"Failure on script step Release is skipped After script runs": {
-			jobResponse: failingScriptBuild,
+			jobResponse:             failingScriptBuild,
+			afterScriptIgnoreErrors: true,
 			expectedOutput: []string{
 				"echo Hello World",
 				"echo After Script",
@@ -184,7 +190,28 @@ func TestMultistepBuild(t *testing.T) {
 			errExpected: true,
 		},
 		"Failure on release step. After script runs.": {
-			jobResponse: failingReleaseBuild,
+			jobResponse:             failingReleaseBuild,
+			afterScriptIgnoreErrors: true,
+			expectedOutput: []string{
+				"echo Hello World",
+				"echo Release",
+				"echo After Script",
+			},
+			errExpected: true,
+		},
+		"Failure in after script step (ignored).": {
+			jobResponse:             failingAfterScriptBuild,
+			afterScriptIgnoreErrors: true,
+			expectedOutput: []string{
+				"echo Hello World",
+				"echo Release",
+				"echo After Script",
+			},
+			errExpected: false,
+		},
+		"Failure in after script step (not ignored).": {
+			jobResponse:             failingAfterScriptBuild,
+			afterScriptIgnoreErrors: false,
 			expectedOutput: []string{
 				"echo Hello World",
 				"echo Release",
@@ -198,6 +225,12 @@ func TestMultistepBuild(t *testing.T) {
 		t.Run(tn, func(t *testing.T) {
 			shellstest.OnEachShell(t, func(t *testing.T, shell string) {
 				build := newBuild(t, tt.jobResponse, shell)
+				if !tt.afterScriptIgnoreErrors {
+					build.Variables = append(build.Variables, common.JobVariable{
+						Key:   "AFTER_SCRIPT_IGNORE_ERRORS",
+						Value: "false",
+					})
+				}
 
 				out, err := buildtest.RunBuildReturningOutput(t, build)
 
@@ -314,18 +347,15 @@ func TestBuildCancel(t *testing.T) {
 	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
 		build := newBuild(t, common.JobResponse{}, shell)
 
-		updateSleepForCMD := func(_ *testing.T, build *common.Build) {
-			if shell != "cmd" {
-				return
-			}
+		buildtest.RunBuildWithCancel(t, build.Runner, nil)
+	})
+}
 
-			resp, err := common.GetRemoteLongRunningBuildWithAfterScriptCMD()
-			require.NoError(t, err)
+func TestBuildWithExecutorCancel(t *testing.T) {
+	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
+		build := newBuild(t, common.JobResponse{}, shell)
 
-			build.JobResponse = resp
-		}
-
-		buildtest.RunBuildWithCancel(t, build.Runner, updateSleepForCMD)
+		buildtest.RunBuildWithExecutorCancel(t, build.Runner, nil)
 	})
 }
 
@@ -474,8 +504,8 @@ func TestBuildWithGitStrategyNoneWithoutLFS(t *testing.T) {
 		assert.NoError(t, err)
 		build := newBuild(t, successfulBuild, shell)
 
-		build.Runner.PreCloneScript = "echo pre-clone-script"
-		build.Runner.PostCloneScript = "echo post-clone-script"
+		build.Runner.PreGetSourcesScript = "echo pre-clone-script"
+		build.Runner.PostGetSourcesScript = "echo post-clone-script"
 		build.Variables = append(build.Variables, common.JobVariable{Key: "GIT_STRATEGY", Value: "none"})
 
 		out, err := buildtest.RunBuildReturningOutput(t, build)
@@ -505,14 +535,80 @@ func TestBuildWithGitStrategyNoneWithLFS(t *testing.T) {
 	})
 }
 
+func TestBuildWithGitStrategyEmptyWithoutLFS(t *testing.T) {
+	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
+		successfulBuild, err := common.GetSuccessfulBuild()
+		assert.NoError(t, err)
+		build := newBuild(t, successfulBuild, shell)
+
+		build.Runner.PreGetSourcesScript = "echo pre-clone-script"
+		build.Runner.PostGetSourcesScript = "echo post-clone-script"
+		build.Variables = append(build.Variables, common.JobVariable{Key: "GIT_STRATEGY", Value: "empty"})
+
+		out, err := buildtest.RunBuildReturningOutput(t, build)
+		assert.NoError(t, err)
+		assert.NotContains(t, out, "Created fresh repository")
+		assert.NotContains(t, out, "Fetching changes")
+		assert.Contains(t, out, "Skipping Git repository setup and creating an empty build directory")
+
+		testFilePath := filepath.Join(build.BuildDir, "test.txt")
+		err = os.WriteFile(testFilePath, []byte{}, os.ModePerm)
+		require.NoError(t, err)
+
+		out, err = buildtest.RunBuildReturningOutput(t, build)
+		assert.NoError(t, err)
+		assert.NotContains(t, out, "Created fresh repository")
+		assert.NotContains(t, out, "Fetching changes")
+		assert.Contains(t, out, "Skipping Git repository setup and creating an empty build directory")
+		assert.Contains(t, out, "pre-clone-script")
+		assert.Contains(t, out, "post-clone-script")
+
+		_, err = os.Stat(testFilePath)
+		assert.Error(t, err)
+		assert.ErrorIs(t, err, os.ErrNotExist, "build directory not cleaned before next build")
+	})
+}
+
+func TestBuildWithGitStrategyEmptyWithLFS(t *testing.T) {
+	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
+		successfulBuild, err := common.GetRemoteSuccessfulLFSBuild()
+		assert.NoError(t, err)
+		build := newBuild(t, successfulBuild, shell)
+
+		build.Variables = append(build.Variables, common.JobVariable{Key: "GIT_STRATEGY", Value: "empty"})
+
+		out, err := buildtest.RunBuildReturningOutput(t, build)
+		assert.NoError(t, err)
+		assert.NotContains(t, out, "Created fresh repository")
+		assert.NotContains(t, out, "Fetching changes")
+		assert.Contains(t, out, "Skipping Git repository setup and creating an empty build directory")
+		assertLFSFileNotPresent(t, build)
+
+		testFilePath := filepath.Join(build.BuildDir, "test.txt")
+		err = os.WriteFile(testFilePath, []byte{}, os.ModePerm)
+		require.NoError(t, err)
+
+		out, err = buildtest.RunBuildReturningOutput(t, build)
+		assert.NoError(t, err)
+		assert.NotContains(t, out, "Created fresh repository")
+		assert.NotContains(t, out, "Fetching changes")
+		assert.Contains(t, out, "Skipping Git repository setup and creating an empty build directory")
+		assertLFSFileNotPresent(t, build)
+
+		_, err = os.Stat(testFilePath)
+		assert.Error(t, err)
+		assert.ErrorIs(t, err, os.ErrNotExist, "build directory not cleaned before next build")
+	})
+}
+
 func TestBuildWithGitStrategyFetchWithoutLFS(t *testing.T) {
 	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
 		successfulBuild, err := common.GetSuccessfulBuild()
 		assert.NoError(t, err)
 		build := newBuild(t, successfulBuild, shell)
 
-		build.Runner.PreCloneScript = "echo pre-clone-script"
-		build.Runner.PostCloneScript = "echo post-clone-script"
+		build.Runner.PreGetSourcesScript = "echo pre-clone-script"
+		build.Runner.PostGetSourcesScript = "echo post-clone-script"
 		build.Variables = append(build.Variables, common.JobVariable{Key: "GIT_STRATEGY", Value: "fetch"})
 
 		out, err := buildtest.RunBuildReturningOutput(t, build)
@@ -591,8 +687,8 @@ func TestBuildWithGitStrategyFetchNoCheckoutWithoutLFS(t *testing.T) {
 		assert.NoError(t, err)
 		build := newBuild(t, successfulBuild, shell)
 
-		build.Runner.PreCloneScript = "echo pre-clone-script"
-		build.Runner.PostCloneScript = "echo post-clone-script"
+		build.Runner.PreGetSourcesScript = "echo pre-clone-script"
+		build.Runner.PostGetSourcesScript = "echo post-clone-script"
 		build.Variables = append(
 			build.Variables,
 			common.JobVariable{Key: "GIT_STRATEGY", Value: "fetch"},
@@ -647,8 +743,8 @@ func TestBuildWithGitStrategyCloneWithoutLFS(t *testing.T) {
 		assert.NoError(t, err)
 		build := newBuild(t, successfulBuild, shell)
 
-		build.Runner.PreCloneScript = "echo pre-clone-script"
-		build.Runner.PostCloneScript = "echo post-clone-script"
+		build.Runner.PreGetSourcesScript = "echo pre-clone-script"
+		build.Runner.PostGetSourcesScript = "echo post-clone-script"
 		build.Variables = append(build.Variables, common.JobVariable{Key: "GIT_STRATEGY", Value: "clone"})
 
 		out, err := buildtest.RunBuildReturningOutput(t, build)
@@ -704,8 +800,8 @@ func TestBuildWithGitStrategyCloneNoCheckoutWithoutLFS(t *testing.T) {
 		assert.NoError(t, err)
 		build := newBuild(t, successfulBuild, shell)
 
-		build.Runner.PreCloneScript = "echo pre-clone-script"
-		build.Runner.PostCloneScript = "echo post-clone-script"
+		build.Runner.PreGetSourcesScript = "echo pre-clone-script"
+		build.Runner.PostGetSourcesScript = "echo post-clone-script"
 		build.Variables = append(
 			build.Variables,
 			common.JobVariable{Key: "GIT_STRATEGY", Value: "clone"},
@@ -1167,6 +1263,54 @@ func TestBuildGitFetchStrategySubmoduleRecursiveCleanup(t *testing.T) {
 	})
 }
 
+func TestBuildGitFetchStrategyFallback(t *testing.T) {
+	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
+		successfulBuild, err := common.GetLocalBuildResponse()
+		assert.NoError(t, err)
+
+		build := newBuild(t, successfulBuild, shell)
+
+		// Perform a successful build that doesn't fetch submodules.
+		build.Variables = append(
+			build.Variables,
+			common.JobVariable{Key: "GIT_STRATEGY", Value: "fetch"},
+		)
+		_, err = buildtest.RunBuildReturningOutput(t, build)
+		require.NoError(t, err)
+
+		// Add a file in a submodule. This situation can arise naturally and in
+		// this case there is no combination of `git clean` or `git for-each-submodule`
+		// that can remove the file. Deleting all tracked files via `git rm -rf .`
+		// will work though.
+		testTxt := filepath.Join(build.BuildDir, "gitlab-grack", "test.txt")
+		err = os.WriteFile(testTxt, []byte("content"), 0600)
+		require.NoError(t, err)
+
+		// Now do another build but this time try to fetch the submodules.
+		// Updating the submodules will fail because `test.txt` exists, and
+		// `git clean` won't remove it because it is in a submodule.
+		//
+		// But since we set `GET_SOURCES_ATTEMPTS` to 2, before trying for
+		// the second time it will delete all the tracked and untracked files
+		// so the second attempt will succeed.
+		build.Variables = append(
+			build.Variables,
+			common.JobVariable{Key: "GET_SOURCES_ATTEMPTS", Value: "2"},
+			common.JobVariable{Key: "GIT_SUBMODULE_STRATEGY", Value: "recursive"},
+		)
+		out, err := buildtest.RunBuildReturningOutput(t, build)
+		err = buildtest.RunBuild(t, build)
+		require.NoError(t, err)
+		require.Contains(t, out, "Deleting tracked and untracked files...")
+
+		// Double check that the submodule was successfully checked out and `test.txt` is gone.
+		_, err = os.Stat(filepath.Join(build.BuildDir, "gitlab-grack", "README.md"))
+		require.NoError(t, err, "submodule was not checked out correctly")
+		_, err = os.Stat(testTxt)
+		require.Error(t, err, "fetch error did not result in a clean clone")
+	})
+}
+
 func TestBuildWithGitSubmoduleStrategyInvalid(t *testing.T) {
 	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
 		successfulBuild, err := common.GetSuccessfulBuild()
@@ -1200,6 +1344,29 @@ func TestBuildWithGitSubmoduleStrategyRecursiveAndGitStrategyNone(t *testing.T) 
 		assert.NotContains(t, out, "Created fresh repository")
 		assert.NotContains(t, out, "Fetching changes")
 		assert.Contains(t, out, "Skipping Git repository setup")
+		assert.NotContains(t, out, "Updating/initializing submodules...")
+		assert.NotContains(t, out, "Updating/initializing submodules recursively...")
+		assert.Contains(t, out, "Skipping Git submodules setup")
+	})
+}
+
+func TestBuildWithGitSubmoduleStrategyRecursiveAndGitStrategyEmpty(t *testing.T) {
+	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
+		successfulBuild, err := common.GetSuccessfulBuild()
+		assert.NoError(t, err)
+		build := newBuild(t, successfulBuild, shell)
+
+		build.Variables = append(
+			build.Variables,
+			common.JobVariable{Key: "GIT_STRATEGY", Value: "empty"},
+			common.JobVariable{Key: "GIT_SUBMODULE_STRATEGY", Value: "recursive"},
+		)
+
+		out, err := buildtest.RunBuildReturningOutput(t, build)
+		assert.NoError(t, err)
+		assert.NotContains(t, out, "Created fresh repository")
+		assert.NotContains(t, out, "Fetching changes")
+		assert.Contains(t, out, "Skipping Git repository setup and creating an empty build directory")
 		assert.NotContains(t, out, "Updating/initializing submodules...")
 		assert.NotContains(t, out, "Updating/initializing submodules recursively...")
 		assert.Contains(t, out, "Skipping Git submodules setup")
@@ -1269,7 +1436,7 @@ func TestBuildWithoutDebugTrace(t *testing.T) {
 		assert.NoError(t, err)
 
 		switch shell {
-		case "pwsh", "powershell", "cmd":
+		case "pwsh", "powershell":
 			assert.NotRegexp(t, `>\s?echo Hello World`, out)
 		default:
 			assert.NotRegexp(t, `[^$] echo Hello World`, out)
@@ -1288,7 +1455,7 @@ func TestBuildWithDebugTrace(t *testing.T) {
 		out, err := buildtest.RunBuildReturningOutput(t, build)
 		assert.NoError(t, err)
 		switch shell {
-		case "pwsh", "powershell", "cmd":
+		case "pwsh", "powershell":
 			assert.Regexp(t, `>\s?echo Hello World`, out)
 		default:
 			assert.Regexp(t, `[^$] echo Hello World`, out)
@@ -1332,8 +1499,8 @@ func TestBuildWithGitSSLAndStrategyFetch(t *testing.T) {
 		assert.NoError(t, err)
 		build := newBuild(t, successfulBuild, shell)
 
-		build.Runner.PreCloneScript = "echo pre-clone-script"
-		build.Runner.PostCloneScript = "echo post-clone-script"
+		build.Runner.PreGetSourcesScript = "echo pre-clone-script"
+		build.Runner.PostGetSourcesScript = "echo post-clone-script"
 		build.Variables = append(build.Variables, common.JobVariable{Key: "GIT_STRATEGY", Value: "fetch"})
 
 		out, err := buildtest.RunBuildReturningOutput(t, build)
@@ -1447,12 +1614,6 @@ func TestInteractiveTerminal(t *testing.T) {
 			shell:              "bash",
 			command:            "sleep 5",
 			expectedStatusCode: http.StatusSwitchingProtocols,
-		},
-		{
-			app:                "cmd.exe",
-			shell:              "cmd",
-			command:            "timeout 2",
-			expectedStatusCode: http.StatusInternalServerError,
 		},
 		{
 			app:                "powershell.exe",
@@ -1716,9 +1877,9 @@ func TestBuildPwshHandlesScriptEncodingCorrectly(t *testing.T) {
 
 func TestBuildScriptSections(t *testing.T) {
 	shellstest.OnEachShell(t, func(t *testing.T, shell string) {
-		if shell == "cmd" || shell == "pwsh" || shell == "powershell" {
+		if shell == "pwsh" || shell == "powershell" {
 			// support for pwsh and powershell tracked in https://gitlab.com/gitlab-org/gitlab-runner/-/issues/28119
-			t.Skip("CMD not supported")
+			t.Skip("pwsh and powershell not supported")
 		}
 		build := newBuild(t, common.JobResponse{}, shell)
 
@@ -1829,4 +1990,169 @@ func TestBuildCacheHelper(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestBuildWithCustomClonePath(t *testing.T) {
+	tests := map[string]string{
+		"using configured build dir": "",
+		// For test isolation we always specify a unique builds dir, appending
+		// `/builds` will test the case when builds_dir is not configured and we
+		// automatically append `/builds` to PWD.
+		"appending default /builds when no build dir configured": "/builds",
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			shellstest.OnEachShell(t, func(t *testing.T, shell string) {
+				var cmd string
+				switch shell {
+				case "powershell", "pwsh":
+					cmd = "Get-Item -Path $CI_BUILDS_DIR/go/src/gitlab.com/gitlab-org/repo"
+				default:
+					cmd = "ls -al $CI_BUILDS_DIR/go/src/gitlab.com/gitlab-org/repo"
+				}
+
+				jobResponse, err := common.GetRemoteBuildResponse(cmd)
+				require.NoError(t, err)
+
+				build := newBuild(t, jobResponse, shell)
+
+				build.Runner.CustomBuildDir = &common.CustomBuildDir{Enabled: true}
+				build.Runner.BuildsDir = build.Runner.BuildsDir + tt
+
+				build.Variables = append(
+					build.Variables,
+					common.JobVariable{
+						Key:   "GIT_CLONE_PATH",
+						Value: "$CI_BUILDS_DIR/go/src/gitlab.com/gitlab-org/repo",
+					},
+				)
+
+				err = buildtest.RunBuild(t, build)
+				assert.NoError(t, err)
+			})
+		})
+	}
+}
+
+func TestCredSetup(t *testing.T) {
+	const (
+		markerForBuild  = "#build# "
+		markerForHelper = "#helper# "
+		token           = "some-random-token"
+	)
+
+	listGitConfig := func(t *testing.T, shell, prefix string) string {
+		switch shell {
+		case shells.Bash:
+			return fmt.Sprintf(`git config -l | sed 's/^/%s/g'`, prefix)
+		case shells.SNPwsh, shells.SNPowershell:
+			return fmt.Sprintf(`(git config -l) -replace '^','%s'`, prefix)
+		default:
+			t.Fatalf("shell %s not supported", shell)
+		}
+		return ""
+	}
+	extractGitConfig := func(blob, prefix string) string {
+		out := []string{}
+		for _, line := range strings.Split(blob, "\n") {
+			if l, ok := strings.CutPrefix(line, prefix); ok {
+				out = append(out, l)
+			}
+		}
+		return strings.Join(out, "\n")
+	}
+
+	tests := []struct {
+		gitUrlsWithoutTokens bool
+		validator            func(t *testing.T, out string, remoteURL string)
+	}{
+		{
+			gitUrlsWithoutTokens: true,
+			validator: func(t *testing.T, out string, remoteURL string) {
+				assert.NotContains(t, remoteURL, "@", "the remote URL should not contain any auth data")
+				assert.NotContains(t, remoteURL, "gitlab-ci-token", "the remote URL should not contain the token user")
+
+				// git cred helper is setup in the helper & build container
+				for _, marker := range []string{markerForHelper, markerForBuild} {
+					gitConfig := extractGitConfig(out, marker)
+					assert.Contains(t, gitConfig, "credential."+remoteURL+".username=gitlab-ci-token", "should contain a username setting")
+					assert.Contains(t, gitConfig, "credential."+remoteURL+".helper=!", "should contain a credential helper")
+					assert.NotContains(t, gitConfig, "remote.origin.url=https://gitlab-ci-token:", "the origin URL should not contain any auth data")
+				}
+			},
+		},
+		{
+			gitUrlsWithoutTokens: false,
+			validator: func(t *testing.T, out string, remoteURL string) {
+				assert.Contains(t, remoteURL, "@", "the remote URL should contain auth data")
+				assert.Contains(t, remoteURL, "gitlab-ci-token", "remote URL should contain the token user")
+
+				// git cred helper is neither setup in the helper or build container
+				for _, marker := range []string{markerForHelper, markerForBuild} {
+					gitConfig := extractGitConfig(out, marker)
+					assert.NotContains(t, gitConfig, "credential."+remoteURL+".username=gitlab-ci-token", "should not contain a username setting")
+					assert.NotContains(t, gitConfig, "credential."+remoteURL+".helper=!", "should not contain a credential helper")
+					assert.Contains(t, gitConfig, "remote.origin.url=https://gitlab-ci-token:", "should contain the origin URL including auth data")
+				}
+			},
+		},
+	}
+
+	for _, test := range tests {
+		name := fmt.Sprintf("tokens:%t", test.gitUrlsWithoutTokens)
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			shellstest.OnEachShell(t, func(t *testing.T, shell string) {
+				t.Parallel()
+
+				jobResponse, err := common.GetRemoteBuildResponse(listGitConfig(t, shell, markerForBuild))
+				require.NoError(t, err)
+
+				jobResponse.Hooks = append(jobResponse.Hooks, common.Hook{
+					Name:   common.HookPostGetSourcesScript,
+					Script: common.StepScript{listGitConfig(t, shell, markerForHelper)},
+				})
+
+				{
+					// inject token
+					u, err := url.Parse(jobResponse.GitInfo.RepoURL)
+					require.NoError(t, err, "parsing original repo URL")
+
+					u.User = url.UserPassword("gitlab-ci-token", token)
+					jobResponse.GitInfo.RepoURL = u.String()
+
+					jobResponse.Token = token
+
+					jobResponse.Variables = append(jobResponse.Variables, common.JobVariable{
+						Key:    "CI_JOB_TOKEN",
+						Value:  token,
+						Masked: true,
+					})
+				}
+
+				build := newBuild(t, jobResponse, shell)
+
+				build.Runner.Environment = append(build.Runner.Environment,
+					"GIT_TRACE=1",
+					"GIT_CURL_VERBOSE=1",
+					"GIT_TRANSFER_TRACE=1",
+					"CI_DEBUG_TRACE=1",
+					"GIT_SUBMODULE_STRATEGY=recursive",
+				)
+
+				buildtest.SetBuildFeatureFlag(build, featureflags.GitURLsWithoutTokens, test.gitUrlsWithoutTokens)
+
+				out, err := buildtest.RunBuildReturningOutput(t, build)
+				assert.NoError(t, err)
+
+				assert.NotContains(t, out, token, "should not contain the token")
+				remoteURL, err := build.GetRemoteURL()
+				assert.NoError(t, err, "getting build's remote URL")
+
+				test.validator(t, out, remoteURL)
+			})
+		})
+	}
 }

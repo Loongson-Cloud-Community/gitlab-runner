@@ -1,15 +1,16 @@
 ---
 stage: Verify
 group: Runner
-info: >-
-  To determine the technical writer assigned to the Stage/Group associated with
-  this page, see
-  https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
+info: To determine the technical writer assigned to the Stage/Group associated with this page, see https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
 ---
 
-# Registering runners **(FREE ALL)**
+# Registering runners
 
-> [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/3414) in GitLab Runner 15.0, a change to the registration request format prevents the GitLab Runner from communicating with GitLab 14.7 and earlier. You must use a GitLab Runner version that is appropriate for the GitLab version, or upgrade the GitLab application.
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** GitLab.com, Self-managed
+
+> - [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/3414) in GitLab Runner 15.0, a change to the registration request format prevents the GitLab Runner from communicating with earlier versions of GitLab. You must use a GitLab Runner version that is appropriate for the GitLab version, or upgrade the GitLab application.
 
 Runner registration is the process that links the runner with one or more GitLab instances. You must register the runner so that it can pick up jobs from the GitLab instance.
 
@@ -23,12 +24,12 @@ Before you register a runner:
 
 ## Register with a runner authentication token
 
-> [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/29613) in GitLab 15.10.
+> - [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/29613) in GitLab 15.10.
 
 Prerequisites:
 
 - Obtain a runner authentication token. You can either:
-  - Create a [shared](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-shared-runner-with-a-runner-authentication-token),
+  - Create an [instance](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-an-instance-runner-with-a-runner-authentication-token),
     [group](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-group-runner-with-a-runner-authentication-token), or
     [project](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-project-runner-with-a-runner-authentication-token) runner.
   - Locate the runner authentication token in the `config.toml` file. Runner authentication tokens have the prefix, `glrt-`.
@@ -77,39 +78,47 @@ To register the runner with a [runner authentication token](https://docs.gitlab.
 
    :::TabTitle Docker
 
-   To launch a short-lived `gitlab-runner` container to register the container
-   you created during installation:
+   To register with a container, you can either:
 
-   - For local system volume mounts:
+   - Use a short-lived `gitlab-runner` container with the correct config volume mount:
+
+     - For local system volume mounts:
+
+       ```shell
+       docker run --rm -it -v /srv/gitlab-runner/config:/etc/gitlab-runner gitlab/gitlab-runner register
+       ```
+
+       If you used a configuration volume other than `/srv/gitlab-runner/config`
+       during installation, update the command with the correct volume.
+
+     - For Docker volume mounts:
+
+       ```shell
+       docker run --rm -it -v gitlab-runner-config:/etc/gitlab-runner gitlab/gitlab-runner:latest register
+       ```
+
+   - Use the executable inside an active runner container:
 
      ```shell
-     docker run --rm -it -v /srv/gitlab-runner/config:/etc/gitlab-runner gitlab/gitlab-runner register
-     ```
-
-     NOTE:
-     If you used a configuration volume other than `/srv/gitlab-runner/config`
-     during installation, update the command with the correct volume.
-
-   - For Docker volume mounts:
-
-     ```shell
-     docker run --rm -it -v gitlab-runner-config:/etc/gitlab-runner gitlab/gitlab-runner:latest register
+     docker exec -it gitlab-runner gitlab-runner register
      ```
 
    ::EndTabs
 
 1. Enter your GitLab URL:
    - For runners on GitLab self-managed, use the URL for your GitLab instance. For example,
-   if your project is hosted on `gitlab.example.com/yourname/yourproject`, your GitLab instance URL is `https://gitlab.example.com`.
-   - For runners on GitLab.com, the `gitlab-ci coordinator URL` is `https://gitlab.com`.
+     if your project is hosted on `gitlab.example.com/yourname/yourproject`, your GitLab instance URL is `https://gitlab.example.com`.
+   - For runners on GitLab.com, the GitLab instance URL is `https://gitlab.com`.
 1. Enter the runner authentication token.
-1. Enter a name for the runner.
+1. Enter a description for the runner.
+1. Enter the job tags, separated by commas.
+1. Enter an optional maintenance note for the runner.
 1. Enter the type of [executor](../executors/index.md).
 
 - To register multiple runners on the same host machine, each with a different configuration,
-repeat the `register` command.
+  repeat the `register` command.
 - To register the same configuration on multiple host machines, use the same runner authentication token
-for each runner registration. For more information, see [Reusing a runner configuration](../fleet_scaling/index.md#reusing-a-runner-configuration).
+  for each runner registration. For more information, see [Reusing a runner configuration](../fleet_scaling/index.md#reusing-a-runner-configuration).
 
 You can also use the [non-interactive mode](../commands/index.md#non-interactive-registration) to use additional arguments to register the runner:
 
@@ -187,10 +196,11 @@ in GitLab 18.0. Runner authentication tokens should be used instead. For more in
 
 Prerequisites:
 
+- Runner registration tokens must be [enabled](https://docs.gitlab.com/ee/administration/settings/continuous_integration.html#enable-runner-registrations-tokens) in the Admin Area.
 - Obtain a runner registration token
-  for a [shared](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-shared-runner-with-a-registration-token-deprecated),
+  at the desired [instance](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-an-instance-runner-with-a-registration-token-deprecated),
   [group](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-project-runner-with-a-registration-token-deprecated), or
-  [project](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-group-runner-with-a-registration-token-deprecated) runner.
+  [project](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-group-runner-with-a-registration-token-deprecated).
 
 After you register the runner, the configuration is saved to the `config.toml`.
 
@@ -245,7 +255,6 @@ To register the runner with a [runner registration token](https://docs.gitlab.co
      docker run --rm -it -v /srv/gitlab-runner/config:/etc/gitlab-runner gitlab/gitlab-runner register
      ```
 
-     NOTE:
      If you used a configuration volume other than `/srv/gitlab-runner/config`
      during installation, update the command with the correct volume.
 
@@ -259,8 +268,8 @@ To register the runner with a [runner registration token](https://docs.gitlab.co
 
 1. Enter your GitLab URL:
    - For GitLab self-managed runners, use the URL for your GitLab instance. For example,
-   if your project is hosted on `gitlab.example.com/yourname/yourproject`, your GitLab instance URL is `https://gitlab.example.com`.
-   - For GitLab.com, the `gitlab-ci coordinator URL` is `https://gitlab.com`.
+     if your project is hosted on `gitlab.example.com/yourname/yourproject`, your GitLab instance URL is `https://gitlab.example.com`.
+   - For GitLab.com, the GitLab instance URL is `https://gitlab.com`.
 1. Enter the token you obtained to register the runner.
 1. Enter a description for the runner.
 1. Enter the job tags, separated by commas.
@@ -364,11 +373,11 @@ docker run --rm -v /srv/gitlab-runner/config:/etc/gitlab-runner gitlab/gitlab-ru
 - `--access-level` creates a [protected runner](https://docs.gitlab.com/ee/ci/runners/configure_runners.html#prevent-runners-from-revealing-sensitive-information).
   - For a protected runner, use the `--access-level="ref_protected"` parameter.
   - For an unprotected runner, use `--access-level="not_protected"` or leave the value undefined.
-- `--maintenance-note` adds information related to runner maintenance. The maximum length is 255 characters.
+- `--maintenance-note` allows adding information you might find helpful for runner maintenance. The maximum length is 255 characters.
 
 ### Legacy-compatible registration process
 
-> [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/4157) in GitLab 16.2.
+> - [Introduced](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/4157) in GitLab 16.2.
 
 Runner registration tokens and several runner configuration arguments were [deprecated](https://gitlab.com/gitlab-org/gitlab/-/issues/379743)
 in GitLab 15.6 and will be removed in GitLab 18.0. To ensure minimal disruption to your automation workflow, the `legacy-compatible registration process` triggers
@@ -394,11 +403,11 @@ Prerequisites:
 - The volume for the location of the template file must be mounted on the GitLab Runner container.
 - A runner authentication or registration token:
   - Obtain a runner authentication token (recommended). You can either:
-    - Create a [shared](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-shared-runner-with-a-runner-authentication-token),
-    [group](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-group-runner-with-a-runner-authentication-token), or
-    [project](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-project-runner-with-a-runner-authentication-token) runner.
+    - Create an [instance](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-an-instance-runner-with-a-runner-authentication-token),
+      [group](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-group-runner-with-a-runner-authentication-token), or
+      [project](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-project-runner-with-a-runner-authentication-token) runner.
     - Locate the runner authentication token in the `config.toml` file. Runner authentication tokens have the prefix, `glrt-`.
-  - Obtain a runner registration token (deprecated) for a [shared](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-shared-runner-with-a-registration-token-deprecated),
+  - Obtain a runner registration token (deprecated) for an [instance](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-an-instance-runner-with-a-registration-token-deprecated),
   [group](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-project-runner-with-a-registration-token-deprecated), or
   [project](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#create-a-group-runner-with-a-registration-token-deprecated) runner.
 
@@ -431,13 +440,13 @@ To register a runner:
 
      ```shell
      $ sudo gitlab-runner register \
-     --template-config /tmp/test-config.template.toml \
-     --non-interactive \
-     --url "https://gitlab.com" \
-     --token <TOKEN> \ "# --registration-token if using the deprecated runner registration token"
-     --name test-runner \
-     --executor kubernetes
-     --host = "http://localhost:9876/"
+         --template-config /tmp/test-config.template.toml \
+         --non-interactive \
+         --url "https://gitlab.com" \
+         --token <TOKEN> \ "# --registration-token if using the deprecated runner registration token"
+         --name test-runner \
+         --executor kubernetes
+         --host = "http://localhost:9876/"
      ```
 
    - The environment variable in the `.gitlab.yaml` file:
@@ -447,8 +456,8 @@ To register a runner:
        TEMPLATE_CONFIG_FILE = <file_path>
      ```
 
-    If you update the environment variable, you do not need to
-    add the file path in the `register` command each time you register.
+     If you update the environment variable, you do not need to
+     add the file path in the `register` command each time you register.
 
 After you register the runner, the settings in the configuration template
 are merged with the `[[runners]]` entry created in the `config.toml`:
@@ -463,7 +472,7 @@ check_interval = 0
 [[runners]]
   name = "test-runner"
   url = "https://gitlab.com"
-  token = glrt-<TOKEN>
+  token = "glrt-<TOKEN>"
   executor = "kubernetes"
   [runners.kubernetes]
     host = "http://localhost:9876/"
@@ -477,10 +486,10 @@ check_interval = 0
     pod_annotations_overwrite_allowed = ""
     [runners.kubernetes.volumes]
 
-       [[runners.kubernetes.volumes.empty_dir]]
-         name = "empty_dir"
-         mount_path = "/path/to/empty_dir"
-         medium = "Memory"
+      [[runners.kubernetes.volumes.empty_dir]]
+        name = "empty_dir"
+        mount_path = "/path/to/empty_dir"
+        medium = "Memory"
 ```
 
 Template settings are merged only for options that are:
@@ -612,3 +621,15 @@ When this error occurs, you can ask a GitLab administrator to:
 
 - Verify that the runner registration token is valid.
 - Confirm that runner registration in the project or group is [permitted](https://docs.gitlab.com/ee/administration/settings/continuous_integration.html#restrict-runner-registration-by-all-members-in-a-group).
+
+### `410 Gone - runner registration disallowed` error
+
+The `410 Gone - runner registration disallowed` error message displays when runner registration through
+registration tokens has been disabled.
+
+When this error occurs, you can ask a GitLab administrator to:
+
+- Verify that the runner registration token is valid.
+- Confirm that runner registration in the instance is [permitted](https://docs.gitlab.com/ee/administration/settings/continuous_integration.html#enable-runner-registrations-tokens).
+- In the case of a group or project runner registration token, verify that runner registration in the respective group
+  and/or project [is allowed](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#enable-use-of-runner-registration-tokens-in-projects-and-groups).

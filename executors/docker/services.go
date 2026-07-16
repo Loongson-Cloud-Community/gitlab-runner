@@ -13,13 +13,30 @@ import (
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/pkg/stdcopy"
-	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/buildlogger"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/container/services"
 	service_helpers "gitlab.com/gitlab-org/gitlab-runner/helpers/service"
 )
+
+type tooManyServicesRequestedError struct {
+	requested int
+	allowed   int
+}
+
+func (e *tooManyServicesRequestedError) Error() string {
+	return fmt.Sprintf("too many services requested: %d, only %d allowed", e.requested, e.allowed)
+}
+
+func (e *tooManyServicesRequestedError) Is(err error) bool {
+	var target *tooManyServicesRequestedError
+	if !errors.As(err, &target) {
+		return false
+	}
+
+	return e.allowed == target.allowed && e.requested == target.requested
+}
 
 func (e *executor) createServices() error {
 	e.SetCurrentStage(ExecutorStageCreatingServices)
@@ -70,6 +87,11 @@ func (e *executor) getServicesDefinitions() (common.Services, error) {
 		}
 
 		serviceDefinitions = append(serviceDefinitions, service)
+	}
+
+	servicesLimit := e.Config.Docker.GetServicesLimit()
+	if servicesLimit >= 0 && len(serviceDefinitions) > servicesLimit {
+		return nil, &tooManyServicesRequestedError{requested: len(serviceDefinitions), allowed: servicesLimit}
 	}
 
 	return serviceDefinitions, nil
@@ -181,22 +203,16 @@ func (e *executor) runServiceHealthCheckContainer(service *types.Container, time
 
 	config := e.createConfigForServiceHealthCheckContainer(service, cmd, waitImage, environment)
 	hostConfig := e.createHostConfigForServiceHealthCheck(service)
-	platform := v1.Platform{
-		Architecture: waitImage.Architecture,
-		OS:           waitImage.Os,
-		OSVersion:    waitImage.OsVersion,
-		Variant:      waitImage.Variant,
-	}
 
 	e.BuildLogger.Debugln(fmt.Sprintf("Creating service healthcheck container %s...", containerName))
-	resp, err := e.client.ContainerCreate(e.Context, config, hostConfig, nil, &platform, containerName)
+	resp, err := e.client.ContainerCreate(e.Context, config, hostConfig, nil, nil, containerName)
 	if err != nil {
 		return fmt.Errorf("create service container: %w", err)
 	}
 	defer func() { _ = e.removeContainer(e.Context, resp.ID) }()
 
 	e.BuildLogger.Debugln(fmt.Sprintf("Starting service healthcheck container %s (%s)...", containerName, resp.ID))
-	err = e.client.ContainerStart(e.Context, resp.ID, types.ContainerStartOptions{})
+	err = e.client.ContainerStart(e.Context, resp.ID, container.StartOptions{})
 	if err != nil {
 		return fmt.Errorf("start service container: %w", err)
 	}
@@ -267,7 +283,10 @@ func (e *executor) waitForServiceContainer(service *types.Container, timeout tim
 	buffer.WriteString(helpers.ANSI_YELLOW + "*********" + helpers.ANSI_RESET + "\n")
 	buffer.WriteString("\n")
 
-	_, _ = e.BuildLogger.Stderr().Write(buffer.Bytes())
+	wc := e.BuildLogger.Stream(buildlogger.StreamExecutorLevel, buildlogger.Stderr)
+	defer wc.Close()
+
+	_, _ = wc.Write(buffer.Bytes())
 
 	return err
 }
@@ -291,12 +310,14 @@ func (e *executor) captureContainersLogs(ctx context.Context, linksMap map[strin
 			}
 		}
 
-		logger := e.BuildLogger.StreamID(buildlogger.StreamStartingServiceLevel)
+		logger := e.BuildLogger.Stream(buildlogger.StreamStartingServiceLevel, buildlogger.Stdout)
+		defer logger.Close()
 
-		sink := service_helpers.NewInlineServiceLogWriter(strings.Join(aliases, "-"), logger.Stdout())
+		sink := service_helpers.NewInlineServiceLogWriter(strings.Join(aliases, "-"), logger)
 		if err := e.captureContainerLogs(ctx, service.ID, service.Names[0], sink); err != nil {
 			e.BuildLogger.Warningln(err.Error())
 		}
+		logger.Close()
 	}
 }
 
@@ -307,7 +328,7 @@ func (e *executor) captureContainersLogs(ctx context.Context, linksMap map[strin
 // and written when we disconnect from the container (or it is stopped). The
 // specified sink is closed when the source is completely drained.
 func (e *executor) captureContainerLogs(ctx context.Context, cid, containerName string, sink io.WriteCloser) error {
-	source, err := e.client.ContainerLogs(ctx, cid, types.ContainerLogsOptions{
+	source, err := e.client.ContainerLogs(ctx, cid, container.LogsOptions{
 		ShowStderr: true,
 		ShowStdout: true,
 		Timestamps: true,

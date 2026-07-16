@@ -23,13 +23,6 @@ TAR_XZ_ALPINE += ${BASE_TAR_PATH}-alpine-arm64.tar.xz
 TAR_XZ_ALPINE += ${BASE_TAR_PATH}-alpine-s390x.tar.xz
 TAR_XZ_ALPINE += ${BASE_TAR_PATH}-alpine-ppc64le.tar.xz
 
-TAR_XZ_ALPINE_315 += ${BASE_TAR_PATH}-alpine3.15-x86_64.tar.xz
-TAR_XZ_ALPINE_315 += ${BASE_TAR_PATH}-alpine3.15-x86_64-pwsh.tar.xz
-TAR_XZ_ALPINE_315 += ${BASE_TAR_PATH}-alpine3.15-arm.tar.xz
-TAR_XZ_ALPINE_315 += ${BASE_TAR_PATH}-alpine3.15-arm64.tar.xz
-TAR_XZ_ALPINE_315 += ${BASE_TAR_PATH}-alpine3.15-s390x.tar.xz
-TAR_XZ_ALPINE_315 += ${BASE_TAR_PATH}-alpine3.15-ppc64le.tar.xz
-
 TAR_XZ_ALPINE_316 += ${BASE_TAR_PATH}-alpine3.16-x86_64.tar.xz
 TAR_XZ_ALPINE_316 += ${BASE_TAR_PATH}-alpine3.16-x86_64-pwsh.tar.xz
 TAR_XZ_ALPINE_316 += ${BASE_TAR_PATH}-alpine3.16-arm.tar.xz
@@ -50,6 +43,12 @@ TAR_XZ_ALPINE_318 += ${BASE_TAR_PATH}-alpine3.18-arm.tar.xz
 TAR_XZ_ALPINE_318 += ${BASE_TAR_PATH}-alpine3.18-arm64.tar.xz
 TAR_XZ_ALPINE_318 += ${BASE_TAR_PATH}-alpine3.18-s390x.tar.xz
 TAR_XZ_ALPINE_318 += ${BASE_TAR_PATH}-alpine3.18-ppc64le.tar.xz
+
+TAR_XZ_ALPINE_319 += ${BASE_TAR_PATH}-alpine3.19-x86_64.tar.xz
+TAR_XZ_ALPINE_319 += ${BASE_TAR_PATH}-alpine3.19-arm.tar.xz
+TAR_XZ_ALPINE_319 += ${BASE_TAR_PATH}-alpine3.19-arm64.tar.xz
+TAR_XZ_ALPINE_319 += ${BASE_TAR_PATH}-alpine3.19-s390x.tar.xz
+TAR_XZ_ALPINE_319 += ${BASE_TAR_PATH}-alpine3.19-ppc64le.tar.xz
 
 TAR_XZ_ALPINE_LATEST += ${BASE_TAR_PATH}-alpine-latest-x86_64.tar.xz
 TAR_XZ_ALPINE_LATEST += ${BASE_TAR_PATH}-alpine-latest-arm.tar.xz
@@ -93,6 +92,7 @@ BINARIES += ${BASE_BINARY_PATH}.riscv64
 GO_ARCH_x86_64 = linux/amd64
 GO_ARCH_arm = linux/arm
 GO_ARCH_arm64 = linux/arm64
+GO_ARCH_aarch64 = linux/arm64
 GO_ARCH_s390x = linux/s390x
 GO_ARCH_ppc64le = linux/ppc64le
 GO_ARCH_riscv64 = linux/riscv64
@@ -103,10 +103,10 @@ GO_ARCH_NAME_amd64 = x86_64
 # Go files that are used to create the helper binary.
 HELPER_GO_FILES ?= $(shell find common network -name '*.go')
 
-ALPINE_315_VERSION ?= "3.15"
 ALPINE_316_VERSION ?= "3.16"
 ALPINE_317_VERSION ?= "3.17"
 ALPINE_318_VERSION ?= "3.18"
+ALPINE_319_VERSION ?= "3.19"
 UBUNTU_VERSION ?= "20.04"
 
 # Build the Runner Helper binaries for the host platform.
@@ -130,7 +130,7 @@ ${BASE_BINARY_PATH}-fips: $(HELPER_GO_FILES)
 
 ${BASE_BINARY_PATH}-fips-docker: export GOOS ?= linux
 ${BASE_BINARY_PATH}-fips-docker: export GOARCH ?= amd64
-${BASE_BINARY_PATH}-fips-docker: export GO_VERSION ?= 1.20
+${BASE_BINARY_PATH}-fips-docker: export GO_VERSION ?= 1.22
 ${BASE_BINARY_PATH}-fips-docker: $(HELPER_GO_FILES)
 	# Building $(NAME)-helper in version $(VERSION) for FIPS $(GOOS) $(GOARCH)
 	@docker build -t gitlab-runner-helper-fips --build-arg GOOS="$(GOOS)" --build-arg GOARCH="$(GOARCH)" --build-arg GO_VERSION="$(GO_VERSION)" -f dockerfiles/fips/helper.fips.Dockerfile .
@@ -160,13 +160,10 @@ helper-dockerarchive-host:
 
 # Build the Runner Helper tar files for all supported platforms.
 .PHONY: helper-dockerarchive
-helper-dockerarchive: helper-dockerarchive-alpine helper-dockerarchive-alpine3.15 helper-dockerarchive-alpine3.16 helper-dockerarchive-alpine3.17 helper-dockerarchive-alpine3.18 helper-dockerarchive-alpine-latest helper-dockerarchive-ubuntu
+helper-dockerarchive: helper-dockerarchive-alpine helper-dockerarchive-alpine3.16 helper-dockerarchive-alpine3.17 helper-dockerarchive-alpine3.18 helper-dockerarchive-alpine3.19 helper-dockerarchive-alpine-latest helper-dockerarchive-ubuntu
 
 .PHONY: helper-dockerarchive-alpine
 helper-dockerarchive-alpine: $(TAR_XZ_ALPINE)
-
-.PHONY: helper-dockerarchive-alpine3.15
-helper-dockerarchive-alpine3.15: $(TAR_XZ_ALPINE_315)
 
 .PHONY: helper-dockerarchive-alpine3.16
 helper-dockerarchive-alpine3.16: $(TAR_XZ_ALPINE_316)
@@ -176,6 +173,9 @@ helper-dockerarchive-alpine3.17: $(TAR_XZ_ALPINE_317)
 
 .PHONY: helper-dockerarchive-alpine3.18
 helper-dockerarchive-alpine3.18: $(TAR_XZ_ALPINE_318)
+
+.PHONY: helper-dockerarchive-alpine3.19
+helper-dockerarchive-alpine3.19: $(TAR_XZ_ALPINE_319)
 
 .PHONY: helper-dockerarchive-alpine-edge
 helper-dockerarchive-alpine-edge: $(TAR_XZ_ALPINE_EDGE)
@@ -198,11 +198,13 @@ ${BASE_TAR_PATH}-%-pwsh.tar.xz: ${BASE_TAR_PATH}-%-pwsh.tar
 ${BASE_TAR_PATH}-%.tar.xz: ${BASE_TAR_PATH}-%.tar
 	xz $(TAR_XZ_ARGS) $<
 
+${BASE_TAR_PATH}-ubi-fips-%.tar: export DUMB_INIT_VERSION ?= 1.2.5
 ${BASE_TAR_PATH}-ubi-fips-%.tar: export TARGET_DOCKERFILE ?= Dockerfile.fips
 ${BASE_TAR_PATH}-ubi-fips-%.tar: export HELPER_BINARY_POSTFIX ?= -fips
+${BASE_TAR_PATH}-ubi-fips-%.tar: export DUMB_INIT_VERSION ?= 1.2.5
 ${BASE_TAR_PATH}-ubi-fips-%.tar:
 	@mkdir -p $$(dirname $@_)
-	@./ci/build_helper_docker registry.gitlab.com/gitlab-org/gitlab-runner/ubi-fips-base $* $@ $(UBI_FIPS_VERSION)
+	@./ci/build_helper_docker $(UBI_FIPS_BASE_IMAGE) $* $@ $(UBI_FIPS_VERSION)
 
 # See https://github.com/PowerShell/powershell/releases for values of PWSH_VERSION/PWSH_IMAGE_DATE
 ${BASE_TAR_PATH}-alpine-%-pwsh.tar: export IMAGE_SHELL := pwsh
@@ -210,12 +212,6 @@ ${BASE_TAR_PATH}-alpine-%-pwsh.tar: export PWSH_VERSION ?= 7.3
 ${BASE_TAR_PATH}-alpine-%-pwsh.tar: ${BASE_BINARY_PATH}.%
 	@mkdir -p $$(dirname $@_)
 	@./ci/build_helper_docker alpine $* $@ 3.18
-
-${BASE_TAR_PATH}-alpine3.15-%-pwsh.tar: export IMAGE_SHELL := pwsh
-${BASE_TAR_PATH}-alpine3.15-%-pwsh.tar: export PWSH_VERSION ?= 7.3
-${BASE_TAR_PATH}-alpine3.15-%-pwsh.tar: ${BASE_BINARY_PATH}.%
-	@mkdir -p $$(dirname $@_)
-	@./ci/build_helper_docker alpine $* $@ 3.15
 
 ${BASE_TAR_PATH}-alpine3.16-%-pwsh.tar: export IMAGE_SHELL := pwsh
 ${BASE_TAR_PATH}-alpine3.16-%-pwsh.tar: export PWSH_VERSION ?= 7.3
@@ -251,11 +247,6 @@ ${BASE_TAR_PATH}-alpine-%.tar: ${BASE_BINARY_PATH}.%
 	@mkdir -p $$(dirname $@_)
 	@./ci/build_helper_docker alpine $* $@ $(ALPINE_318_VERSION)
 
-${BASE_TAR_PATH}-alpine3.15-%.tar: export DUMB_INIT_VERSION ?= 1.2.5
-${BASE_TAR_PATH}-alpine3.15-%.tar: ${BASE_BINARY_PATH}.%
-	@mkdir -p $$(dirname $@_)
-	@./ci/build_helper_docker alpine $* $@ $(ALPINE_315_VERSION)
-
 ${BASE_TAR_PATH}-alpine3.16-%.tar: export DUMB_INIT_VERSION ?= 1.2.5
 ${BASE_TAR_PATH}-alpine3.16-%.tar: ${BASE_BINARY_PATH}.%
 	@mkdir -p $$(dirname $@_)
@@ -270,6 +261,11 @@ ${BASE_TAR_PATH}-alpine3.18-%.tar: export DUMB_INIT_VERSION ?= 1.2.5
 ${BASE_TAR_PATH}-alpine3.18-%.tar: ${BASE_BINARY_PATH}.%
 	@mkdir -p $$(dirname $@_)
 	@./ci/build_helper_docker alpine $* $@ $(ALPINE_318_VERSION)
+
+${BASE_TAR_PATH}-alpine3.19-%.tar: export DUMB_INIT_VERSION ?= 1.2.5
+${BASE_TAR_PATH}-alpine3.19-%.tar: ${BASE_BINARY_PATH}.%
+	@mkdir -p $$(dirname $@_)
+	@./ci/build_helper_docker alpine $* $@ $(ALPINE_319_VERSION)
 
 ${BASE_TAR_PATH}-alpine-edge-%.tar: export DUMB_INIT_VERSION ?= 1.2.5
 ${BASE_TAR_PATH}-alpine-edge-%.tar: ${BASE_BINARY_PATH}.%

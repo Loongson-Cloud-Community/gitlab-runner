@@ -38,6 +38,7 @@ type GitLabClient struct {
 	lock    sync.Mutex
 
 	apiRequestsCollector *APIRequestsCollector
+	connectionMaxAge     time.Duration
 }
 
 func (n *GitLabClient) getClient(credentials requestCredentials) (c *client, err error) {
@@ -56,7 +57,9 @@ func (n *GitLabClient) getClient(credentials requestCredentials) (c *client, err
 	)
 	c = n.clients[key]
 	if c == nil {
-		c, err = newClient(credentials)
+		c, err = newClient(
+			credentials,
+			WithMaxAge(n.connectionMaxAge))
 		if err != nil {
 			return
 		}
@@ -80,6 +83,7 @@ func (n *GitLabClient) getFeatures(features *common.FeaturesInfo) {
 	features.TraceChecksum = true
 	features.TraceSize = true
 	features.Cancelable = true
+	features.CancelGracefully = true
 }
 
 func (n *GitLabClient) getRunnerVersion(config common.RunnerConfig) common.VersionInfo {
@@ -327,6 +331,10 @@ func (n *GitLabClient) getResponseTLSData(
 	return c.getResponseTLSData(response.TLS, resolveFullChain)
 }
 
+func (n *GitLabClient) SetConnectionMaxAge(age time.Duration) {
+	n.connectionMaxAge = age
+}
+
 func (n *GitLabClient) RegisterRunner(
 	runner common.RunnerCredentials,
 	parameters common.RegisterRunnerParameters,
@@ -339,12 +347,13 @@ func (n *GitLabClient) RegisterRunner(
 	}
 
 	var response common.RegisterRunnerResponse
-	result, statusText, resp := n.doJSON(
+	result, statusText, resp := n.doJSONWithPAT(
 		context.Background(),
 		&runner,
 		http.MethodPost,
 		"runners",
 		http.StatusCreated,
+		runner.Token,
 		&request,
 		&response,
 	)
@@ -373,23 +382,25 @@ func (n *GitLabClient) VerifyRunner(runner common.RunnerCredentials, systemID st
 	}
 
 	var response common.VerifyRunnerResponse
-	result, statusText, resp := n.doJSON(
+	result, statusText, resp := n.doJSONWithPAT(
 		context.Background(),
 		&runner,
 		http.MethodPost,
 		"runners/verify",
 		http.StatusOK,
+		runner.Token,
 		&request,
 		&response,
 	)
 	if result == -1 {
 		// if server is not able to return JSON, let's try plain text (the legacy response format)
-		result, statusText, resp = n.doJSON(
+		result, statusText, resp = n.doJSONWithPAT(
 			context.Background(),
 			&runner,
 			http.MethodPost,
 			"runners/verify",
 			http.StatusOK,
+			runner.Token,
 			&request,
 			nil,
 		)
@@ -426,12 +437,13 @@ func (n *GitLabClient) UnregisterRunner(runner common.RunnerCredentials) bool {
 		Token: runner.Token,
 	}
 
-	result, statusText, resp := n.doJSON(
+	result, statusText, resp := n.doJSONWithPAT(
 		context.Background(),
 		&runner,
 		http.MethodDelete,
 		"runners",
 		http.StatusNoContent,
+		runner.Token,
 		&request,
 		nil,
 	)
@@ -460,12 +472,13 @@ func (n *GitLabClient) UnregisterRunnerManager(runner common.RunnerCredentials, 
 		SystemID: systemID,
 	}
 
-	result, statusText, resp := n.doJSON(
+	result, statusText, resp := n.doJSONWithPAT(
 		context.Background(),
 		&runner,
 		http.MethodDelete,
 		"runners/managers",
 		http.StatusNoContent,
+		runner.Token,
 		&request,
 		nil,
 	)
@@ -585,17 +598,18 @@ func (n *GitLabClient) RequestJob(
 	var response common.JobResponse
 
 	//nolint:bodyclose
-	result, statusText, httpResponse := n.doMeasuredJSON(
+	result, statusText, httpResponse := n.doMeasuredJSONWithPAT(
 		ctx,
 		config.Log(),
 		config.RunnerCredentials.ShortDescription(),
 		config.SystemIDState.GetSystemID(),
 		apiEndpointRequestJob,
-		doJSONParams{
+		doJSONWithPATParams{
 			credentials: &config.RunnerCredentials,
 			method:      http.MethodPost,
 			uri:         "jobs/request",
 			statusCode:  http.StatusCreated,
+			pat:         config.Token,
 			request:     &request, response: &response,
 		},
 	)
@@ -655,17 +669,18 @@ func (n *GitLabClient) UpdateJob(
 	log.Info("Updating job...")
 
 	//nolint:bodyclose
-	statusCode, statusText, response := n.doMeasuredJSON(
+	statusCode, statusText, response := n.doMeasuredJSONWithPAT(
 		context.Background(),
 		config.Log(),
 		config.RunnerCredentials.ShortDescription(),
 		config.SystemIDState.GetSystemID(),
 		apiEndpointUpdateJob,
-		doJSONParams{
+		doJSONWithPATParams{
 			credentials: &config.RunnerCredentials,
 			method:      http.MethodPut,
 			uri:         fmt.Sprintf("jobs/%d", jobInfo.ID),
 			statusCode:  http.StatusOK,
+			pat:         jobCredentials.Token,
 			request:     &request,
 			response:    nil,
 		},

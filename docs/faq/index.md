@@ -4,41 +4,56 @@ group: Runner
 info: To determine the technical writer assigned to the Stage/Group associated with this page, see https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
 ---
 
-# Troubleshooting GitLab Runner **(FREE ALL)**
+# Troubleshooting GitLab Runner
+
+DETAILS:
+**Tier:** Free, Premium, Ultimate
+**Offering:** GitLab.com, Self-managed
 
 This section can assist when troubleshooting GitLab Runner.
 
 NOTE:
-A [Critical Security release](https://about.gitlab.com/releases/2022/02/25/critical-security-release-gitlab-14-8-2-released/) will reset runner registration tokens for your group and projects. If you use an automated process (scripts that encode the value of the registration token) to register runners, this update will break that process. However, it should have no affect on previously registered runners.
+A [Critical Security release](https://about.gitlab.com/releases/2022/02/25/critical-security-release-gitlab-14-8-2-released/) will reset runner registration tokens for your group and projects. If you use an automated process (scripts that encode the value of the registration token) to register runners, this update will break that process. However, it should have no effect on previously registered runners.
 
 ## General troubleshooting tips
 
-View the logs:
+### View the logs
 
-- `tail -100 /var/log/syslog` (Debian)
-- `tail -100 /var/log/messages` (RHEL)
-- `docker logs gitlab-runner-container` (Docker)
-- `kubectl logs gitlab-runner-pod` (Kubernetes)
+The GitLab Runner service sends logs to syslog. To view the logs, see your distribution documentation.
+If your distribution includes the `journalctl` command, you can use the command to view the logs:
 
-Restart the service:
+```shell
+journalctl --unit=gitlab-runner.service -n 100 --no-pager
+docker logs gitlab-runner-container # Docker
+kubectl logs gitlab-runner-pod # Kubernetes
+```
 
-- `service gitlab-runner restart`
+### Restart the service
 
-View the Docker machines:
+```shell
+systemctl restart gitlab-runner.service
+```
 
-- `sudo docker-machine ls`
-- `sudo su - && docker-machine ls`
+### View the Docker machines
 
-Delete all Docker machines:
+```shell
+sudo docker-machine ls
+sudo su - && docker-machine ls
+```
 
-- `docker-machine rm $(docker-machine ls -q)`
+### Delete all Docker machines
 
-After making changes to your `config.toml`:
+```shell
+docker-machine rm $(docker-machine ls -q)
+```
 
-- `service gitlab-runner restart`
-- `docker-machine rm $(docker-machine ls -q)`
-- `tail -f /var/log/syslog` (Debian)
-- `tail -f /var/log/messages` (RHEL)
+### Apply changes to `config.toml`
+
+```shell
+systemctl restart gitlab-runner.service
+docker-machine rm $(docker-machine ls -q) # Docker machine
+journalctl --unit=gitlab-runner.service -f # Tail the logs to check for potential errors
+```
 
 ## Confirm your GitLab and GitLab Runner versions
 
@@ -67,7 +82,11 @@ to be protected in job log output, but not in container logs.
 
 ### In the command line
 
-From a terminal, logged in as root, run:
+From a terminal, logged in as root, run the following.
+
+WARNING:
+This should not be performed on runners with the [Shell executor](../executors/shell.md), because it redefines the `systemd` service
+and runs all jobs as root. This poses security risks and changes to file ownership that makes it difficult to revert to a non privileged account.
 
 ```shell
 gitlab-runner stop
@@ -84,7 +103,7 @@ log_level = "debug"
 
 ### In the Helm Chart
 
-If GitLab Runner was installed in a Kubernetes cluster by using the [GitLab Runner Helm Chart](../install/kubernetes.md), you can enable debug logging by setting the `logLevel` option in the [`values.yaml` customization](../install/kubernetes.md#configuring-gitlab-runner-using-the-helm-chart):
+If GitLab Runner was installed in a Kubernetes cluster by using the [GitLab Runner Helm Chart](../install/kubernetes.md), you can enable debug logging by setting the `logLevel` option in the [`values.yaml` customization](../install/kubernetes.md#configure-gitlab-runner-with-the-helm-chart):
 
 ```yaml
 ## Configure the GitLab Runner logging level. Available values are: debug, info, warn, error, fatal, panic
@@ -113,7 +132,7 @@ In this case, the authentication failure is caused by a service in between the I
 You can tell Docker which DNS server to use by using the `dns` configuration in the `[runners.docker]` section of [the Runner's `config.toml` file](../configuration/advanced-configuration.md#the-runnersdocker-section).
 
 ```toml
-dns           = ["192.168.xxx.xxx","192.168.xxx.xxx"]
+dns = ["192.168.xxx.xxx","192.168.xxx.xxx"]
 ```
 
 ## I'm seeing `x509: certificate signed by unknown authority`
@@ -130,15 +149,25 @@ Check your SELinux policy on your system for possible denials.
 
 ## Docker-machine error: `Unable to query docker version: Cannot connect to the docker engine endpoint.`
 
-If you get the error `Unable to query docker version: Cannot connect to the docker engine endpoint`, it could be related to a TLS failure. When `docker-machine` is installed, it ends up with some certs that don't work.
+This error relates to machine provisioning and might be due to the following reasons:
 
-To fix this issue, clear out the certs and restart the runner. Upon restart, the runner notices the certs are empty and it recreates them.
+- There is a TLS failure. When `docker-machine` is installed, some certificates might be invalid.
+To resolve this issue, remove the certificates and restart the runner:
 
-```shell
-sudo su -
-rm -r /root/.docker/machine/certs/*
-service gitlab-runner restart
-```
+  ```shell
+  sudo su -
+  rm -r /root/.docker/machine/certs/*
+  service gitlab-runner restart
+  ```
+
+  After the runner restarts, it registers that the certificates are empty and recreates them.
+
+- The hostname is longer than the supported length in the provisioned machine. For example, Ubuntu machines have
+  a 64 character limit for `HOST_NAME_MAX`. The hostname is reported by `docker-machine ls`. Check the `MachineName` in the runner configuration
+  and reduce the hostname length if required.
+
+NOTE:
+This error might have occurred before Docker was installed in the machine.
 
 ## `dialing environment connection: ssh: rejected: connect failed (open failed)`
 
@@ -161,7 +190,7 @@ The best solution is to change the [storage driver](https://docs.docker.com/stor
 to either OverlayFS (faster) or DeviceMapper (slower).
 
 Check this article about [configuring and running Docker](https://docs.docker.com/config/daemon/)
-or this article about [control and configure with systemd](https://docs.docker.com/config/daemon/systemd/).
+or this article about [control and configure with systemd](https://docs.docker.com/config/daemon/proxy/#systemd-unit-file).
 
 ## I get 411 when uploading artifacts
 
@@ -284,9 +313,7 @@ working by following the steps below:
 You can, but not sharing the same `config.toml` file.
 
 Running multiple instances of GitLab Runner using the same configuration file can cause
-unexpected and hard-to-debug behavior. In
-[GitLab Runner 12.2](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/4407),
-only a single instance of GitLab Runner can use a specific `config.toml` file at
+unexpected and hard-to-debug behavior. Only a single instance of GitLab Runner can use a specific `config.toml` file at
 one time.
 
 ## `Job failed (system failure): preparing environment:`
@@ -319,7 +346,7 @@ that creates artifacts. Due to the change in system time, SSL certificates are e
 
 To ensure SSL verification can succeed during artifact upload,
 change the system time back to a valid date and time at the end
-of the job.  
+of the job.
 Because the creation time of the artifacts file has also changed,
 they are automatically archived.
 
@@ -346,6 +373,8 @@ Without the role binding, the runner pod no longer has access.
 See [this issue](https://gitlab.com/gitlab-org/charts/gitlab-runner/-/issues/225)
 for details.
 
+<!-- markdownlint-disable line-length -->
+
 ## Elasticsearch service container startup error `max virtual memory areas vm.max_map_count [65530] is too low, increase to at least [262144]`
 
 Elasticsearch has a `vm.max_map_count` requirement that has to be set on the instance on which Elasticsearch is run.
@@ -356,6 +385,26 @@ for how to set this value correctly depending on the platform.
 ## `Preparing the "docker+machine" executor ERROR: Preparation failed: exit status 1 Will be retried in 3s`
 
 This error can occur when the Docker machine is not able to successfully create the executor virtual machines. To get more information
-about the error, manually create the virtual machine with the same `MachineOptions` that you have defined in your `config.toml`.  
+about the error, manually create the virtual machine with the same `MachineOptions` that you have defined in your `config.toml`.
 
 For example: `docker-machine create --driver=google --google-project=GOOGLE-PROJECT-ID --google-zone=GOOGLE-ZONE ...`.
+
+<!-- markdownlint-enable line-length -->
+
+## `No unique index found for name`
+
+This error might occur when you create or update a runner and
+the database does not have a unique index for the `tags` table.
+In the GitLab UI, you might get a `Response not successful: Received status code 500` error.
+
+This issue might affect long-lived instances that have gone through many major upgrades.
+To resolve this issue:
+
+1. In the [Rails console](https://docs.gitlab.com/ee/administration/operations/rails_console.html), consolidate any duplicate tags that
+   might exist in the table by running the [`dedupe.rb`](https://gitlab.com/gitlab-org/gitlab/-/snippets/3700665) script.
+1. Create a unique index for the `tags` table:
+
+   ```sql
+   DROP INDEX IF EXISTS index_tags_on_name; -- Drop a potentially invalid index
+   CREATE UNIQUE INDEX index_tags_on_name ON tags USING btree (name);
+   ```

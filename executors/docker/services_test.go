@@ -16,7 +16,10 @@ import (
 
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/api/types/system"
 	"github.com/docker/go-connections/nat"
+	"github.com/hashicorp/go-version"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -48,7 +51,7 @@ func testServiceFromNamedImage(t *testing.T, description, imageName, serviceName
 
 	e := &executor{
 		client: c,
-		info: types.Info{
+		info: system.Info{
 			OSType:       helperimage.OSTypeLinux,
 			Architecture: "amd64",
 		},
@@ -65,12 +68,14 @@ func testServiceFromNamedImage(t *testing.T, description, imageName, serviceName
 	e.Build.Runner.Token = "abcdef1234567890"
 	e.Context = context.Background()
 
-	e.helperImageInfo, err = helperimage.Get(common.REVISION, helperimage.Config{
+	e.helperImageInfo, err = helperimage.Get(common.VERSION, helperimage.Config{
 		OSType:        e.info.OSType,
 		Architecture:  e.info.Architecture,
 		KernelVersion: e.info.KernelVersion,
 	})
 	require.NoError(t, err)
+
+	e.serverAPIVersion = version.Must(version.NewVersion("1.43"))
 
 	err = e.createLabeler()
 	require.NoError(t, err)
@@ -88,7 +93,7 @@ func testServiceFromNamedImage(t *testing.T, description, imageName, serviceName
 		"ContainerRemove",
 		e.Context,
 		containerNameMatcher,
-		types.ContainerRemoveOptions{RemoveVolumes: true, Force: true},
+		container.RemoveOptions{RemoveVolumes: true, Force: true},
 	).
 		Return(nil).
 		Once()
@@ -164,7 +169,7 @@ func TestDockerServicesTmpfsSetting(t *testing.T) {
 		},
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 		require.NotEmpty(t, hostConfig.Tmpfs)
 	}
 
@@ -176,7 +181,7 @@ func TestDockerServicesDNSSetting(t *testing.T) {
 		DNS: []string{"2001:db8::1", "192.0.2.1"},
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 		require.Equal(t, dockerConfig.DNS, hostConfig.DNS)
 	}
 
@@ -188,7 +193,7 @@ func TestDockerServicesDNSSearchSetting(t *testing.T) {
 		DNSSearch: []string{"mydomain.example"},
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 		require.Equal(t, dockerConfig.DNSSearch, hostConfig.DNSSearch)
 	}
 
@@ -200,7 +205,7 @@ func TestDockerServicesExtraHostsSetting(t *testing.T) {
 		ExtraHosts: []string{"foo.example:2001:db8::1", "bar.example:192.0.2.1"},
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 		require.Equal(t, dockerConfig.ExtraHosts, hostConfig.ExtraHosts)
 	}
 
@@ -213,10 +218,10 @@ func TestDockerServiceUserNSSetting(t *testing.T) {
 		UsernsMode: "host",
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 		assert.Equal(t, container.UsernsMode(""), hostConfig.UsernsMode)
 	}
-	cceWithHostUsernsMode := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+	cceWithHostUsernsMode := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 		assert.Equal(t, container.UsernsMode("host"), hostConfig.UsernsMode)
 	}
 
@@ -279,7 +284,7 @@ func TestDockerServicePrivilegedSetting(t *testing.T) {
 			AllowedPrivilegedServices: test.allowedImages,
 		}
 
-		cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {
+		cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
 			var message string
 			if test.expectedPrivileged {
 				message = "%q must be allowed by %q"
@@ -301,7 +306,8 @@ func TestDockerWithNoDockerConfigAndWithServiceImagePullPolicyAlways(t *testing.
 		PullPolicies: []common.DockerPullPolicy{common.PullPolicyAlways},
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {}
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
+	}
 
 	c, e := prepareTestDockerConfiguration(t, dockerConfig, cce)
 	defer c.AssertExpectations(t)
@@ -334,7 +340,8 @@ func TestDockerWithDockerConfigAlwaysAndIfNotPresentAndWithServiceImagePullPolic
 		PullPolicies: []common.DockerPullPolicy{common.PullPolicyIfNotPresent},
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {}
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
+	}
 
 	c, e := createExecutorForTestDockerConfiguration(t, dockerConfig, cce)
 
@@ -373,7 +380,8 @@ func TestDockerWithDockerConfigAlwaysButNotAllowedAndWithNoServiceImagePullPolic
 	}
 	serviceConfig := common.Image{}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {}
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
+	}
 	_, e := createExecutorForTestDockerConfiguration(t, dockerConfig, cce)
 
 	err := e.createVolumesManager()
@@ -411,7 +419,8 @@ func TestDockerWithDockerConfigAlwaysAndWithServiceImagePullPolicyIfNotPresent(t
 		PullPolicies: []common.DockerPullPolicy{common.PullPolicyIfNotPresent},
 	}
 
-	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig) {}
+	cce := func(t *testing.T, config *container.Config, hostConfig *container.HostConfig, _ *network.NetworkingConfig) {
+	}
 	_, e := createExecutorForTestDockerConfiguration(t, dockerConfig, cce)
 
 	err := e.createVolumesManager()
@@ -448,8 +457,13 @@ func TestGetServiceDefinitions(t *testing.T) {
 	e.Config = common.RunnerConfig{}
 	e.Config.Docker = &common.DockerConfig{}
 
+	testServicesLimit := func(i int) *int {
+		return &i
+	}
+
 	tests := map[string]struct {
 		services         []common.Service
+		servicesLimit    *int
 		buildServices    []common.Image
 		allowedServices  []string
 		expectedServices common.Services
@@ -563,12 +577,47 @@ func TestGetServiceDefinitions(t *testing.T) {
 				},
 			},
 		},
+		"requested 1 service, max 0": {
+			services: []common.Service{
+				{
+					Name: "name",
+				},
+			},
+			servicesLimit: testServicesLimit(0),
+			expectedErr:   (&tooManyServicesRequestedError{requested: 1, allowed: 0}).Error(),
+		},
+		"requested 1 service, max 1": {
+			services: []common.Service{
+				{
+					Name: "name",
+				},
+			},
+			servicesLimit: testServicesLimit(1),
+			expectedServices: common.Services{
+				{
+					Name: "name",
+				},
+			},
+		},
+		"requested 2 services, max 1": {
+			services: []common.Service{
+				{
+					Name: "name",
+				},
+				{
+					Name: "name",
+				},
+			},
+			servicesLimit: testServicesLimit(1),
+			expectedErr:   (&tooManyServicesRequestedError{requested: 2, allowed: 1}).Error(),
+		},
 	}
 
 	for tn, tt := range tests {
 		t.Run(tn, func(t *testing.T) {
 			e.Config.Docker.Services = tt.services
 			e.Config.Docker.AllowedServices = tt.allowedServices
+			e.Config.Docker.ServicesLimit = tt.servicesLimit
 			e.Build.Services = tt.buildServices
 
 			svcs, err := e.getServicesDefinitions()
@@ -832,7 +881,7 @@ func Test_Executor_captureContainerLogs(t *testing.T) {
 			defer buf.Close()
 
 			trace := &common.Trace{Writer: buf}
-			e.BuildLogger = buildlogger.New(trace, logrus.WithFields(logrus.Fields{}))
+			e.BuildLogger = buildlogger.New(trace, logrus.WithFields(logrus.Fields{}), buildlogger.Options{})
 
 			isw := service_helpers.NewInlineServiceLogWriter(cName, trace)
 
@@ -898,7 +947,7 @@ func Test_Executor_captureContainersLogs(t *testing.T) {
 
 	e := &executor{services: containers}
 	e.client = c
-	e.BuildLogger = buildlogger.New(&common.Trace{Writer: &logs}, logrus.NewEntry(lentry))
+	e.BuildLogger = buildlogger.New(&common.Trace{Writer: &logs}, logrus.NewEntry(lentry), buildlogger.Options{})
 	e.Build = &common.Build{}
 
 	ctx := context.Background()

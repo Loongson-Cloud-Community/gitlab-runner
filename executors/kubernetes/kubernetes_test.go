@@ -12,26 +12,33 @@ import (
 	"math"
 	"net/http"
 	"net/url"
-	"os"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/jpillora/backoff"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"gitlab.com/gitlab-org/gitlab-runner/helpers/retry"
 	api "k8s.io/api/core/v1"
 	kubeerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kuberuntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/kubernetes"
+	testclient "k8s.io/client-go/kubernetes/fake"
+	restclient "k8s.io/client-go/rest"
 	"k8s.io/client-go/rest/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/util/exec"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
@@ -419,13 +426,9 @@ func testVolumeMountsFeatureFlag(t *testing.T, featureFlagName string, featureFl
 
 	for tn, tt := range tests {
 		t.Run(tn, func(t *testing.T) {
-			e := &executor{
-				AbstractExecutor: executors.AbstractExecutor{
-					ExecutorOptions: executorOptions,
-					Build:           tt.Build,
-					Config:          tt.RunnerConfig,
-				},
-			}
+			e := newExecutor()
+			e.AbstractExecutor.Build = tt.Build
+			e.AbstractExecutor.Config = tt.RunnerConfig
 
 			buildtest.SetBuildFeatureFlag(e.Build, featureFlagName, featureFlagValue)
 			assert.Equal(t, tt.Expected(featureFlagValue), e.getVolumeMounts())
@@ -533,6 +536,8 @@ func testVolumesFeatureFlag(t *testing.T, featureFlagName string, featureFlagVal
 								},
 							},
 							EmptyDirs: []common.KubernetesEmptyDir{
+								{Name: "emptyDirWithoutSize", MountPath: "/path/to/empty/dir", Medium: "Memory"},
+								{Name: "emptyDirWithSpaceSize", MountPath: "/path/to/empty/dir", Medium: "Memory", SizeLimit: "  "},
 								{Name: "emptyDir", MountPath: "/path/to/empty/dir", Medium: "Memory", SizeLimit: "1G"},
 								{
 									Name:      "emptyDir-subpath",
@@ -602,6 +607,8 @@ func testVolumesFeatureFlag(t *testing.T, featureFlagName string, featureFlagVal
 							},
 						},
 					},
+					{Name: "emptyDirWithoutSize", VolumeSource: api.VolumeSource{EmptyDir: &api.EmptyDirVolumeSource{Medium: "Memory"}}},
+					{Name: "emptyDirWithSpaceSize", VolumeSource: api.VolumeSource{EmptyDir: &api.EmptyDirVolumeSource{Medium: "Memory"}}},
 					{Name: "emptyDir", VolumeSource: api.VolumeSource{EmptyDir: &api.EmptyDirVolumeSource{Medium: "Memory", SizeLimit: &oneGig}}},
 					{Name: "emptyDir-subpath", VolumeSource: api.VolumeSource{EmptyDir: &api.EmptyDirVolumeSource{Medium: "Memory", SizeLimit: &oneGig}}},
 					{
@@ -671,13 +678,9 @@ func testVolumesFeatureFlag(t *testing.T, featureFlagName string, featureFlagVal
 
 	for tn, tt := range tests {
 		t.Run(tn, func(t *testing.T) {
-			e := &executor{
-				AbstractExecutor: executors.AbstractExecutor{
-					ExecutorOptions: executorOptions,
-					Build:           tt.Build,
-					Config:          tt.RunnerConfig,
-				},
-			}
+			e := newExecutor()
+			e.AbstractExecutor.Build = tt.Build
+			e.AbstractExecutor.Config = tt.RunnerConfig
 
 			buildtest.SetBuildFeatureFlag(e.Build, featureFlagName, featureFlagValue)
 			assert.Equal(t, tt.Expected(featureFlagValue), e.getVolumes())
@@ -687,11 +690,6 @@ func testVolumesFeatureFlag(t *testing.T, featureFlagName string, featureFlagVal
 
 func testSetupBuildPodServiceCreationErrorFeatureFlag(t *testing.T, featureFlagName string, featureFlagValue bool) {
 	version, _ := testVersionAndCodec()
-	helperImageInfo, err := helperimage.Get(common.REVISION, helperimage.Config{
-		OSType:       helperimage.OSTypeLinux,
-		Architecture: "amd64",
-	})
-	require.NoError(t, err)
 
 	runnerConfig := common.RunnerConfig{
 		RunnerSettings: common.RunnerSettings{
@@ -734,55 +732,50 @@ func testSetupBuildPodServiceCreationErrorFeatureFlag(t *testing.T, featureFlagN
 	mockFc.On("IsHostAliasSupported").Return(true, nil)
 	mockPullManager := &pull.MockManager{}
 	defer mockPullManager.AssertExpectations(t)
-	ex := executor{
-		kubeClient: testKubernetesClient(version, fake.CreateHTTPClient(fakeRoundTripper)),
-		options: &kubernetesOptions{
-			Image: common.Image{
-				Name:  "test-image",
-				Ports: []common.Port{{Number: 80}},
-			},
-			Services: common.Services{
-				{
-					Name:  "test-service",
-					Alias: "custom_name",
-					Ports: []common.Port{
-						{
-							Number:   81,
-							Name:     "custom_port_name",
-							Protocol: "http",
-						},
+
+	ex := newExecutor()
+	ex.kubeClient = testKubernetesClient(version, fake.CreateHTTPClient(fakeRoundTripper))
+	ex.options = &kubernetesOptions{
+		Image: common.Image{
+			Name:  "test-image",
+			Ports: []common.Port{{Number: 80}},
+		},
+		Services: common.Services{
+			{
+				Name:  "test-service",
+				Alias: "custom_name",
+				Ports: []common.Port{
+					{
+						Number:   81,
+						Name:     "custom_port_name",
+						Protocol: "http",
 					},
 				},
 			},
 		},
-		AbstractExecutor: executors.AbstractExecutor{
-			Config:     runnerConfig,
-			BuildShell: &common.ShellConfiguration{},
-			Build: &common.Build{
-				JobResponse: common.JobResponse{
-					Variables: []common.JobVariable{},
-				},
-				Runner: &runnerConfig,
-			},
-			ProxyPool: proxy.NewPool(),
-		},
-		helperImageInfo: helperImageInfo,
-		featureChecker:  mockFc,
-		pullManager:     mockPullManager,
 	}
+	ex.AbstractExecutor.Config = runnerConfig
+	ex.AbstractExecutor.BuildShell = &common.ShellConfiguration{}
+	ex.AbstractExecutor.Build = &common.Build{
+		Runner: &runnerConfig,
+	}
+	ex.AbstractExecutor.ProxyPool = proxy.NewPool()
+	ex.featureChecker = mockFc
+	ex.pullManager = mockPullManager
+
 	buildtest.SetBuildFeatureFlag(ex.Build, featureFlagName, featureFlagValue)
 
-	mockPullManager.On("GetPullPolicyFor", ex.options.Services[0].Name).
+	mockPullManager.On("GetPullPolicyFor", "svc-0").
 		Return(api.PullAlways, nil).
 		Once()
-	mockPullManager.On("GetPullPolicyFor", ex.options.Image.Name).
+	mockPullManager.On("GetPullPolicyFor", buildContainerName).
 		Return(api.PullAlways, nil).
 		Once()
-	mockPullManager.On("GetPullPolicyFor", runnerConfig.RunnerSettings.Kubernetes.HelperImage).
+	mockPullManager.On("GetPullPolicyFor", helperContainerName).
 		Return(api.PullAlways, nil).
 		Once()
 
-	err = ex.prepareOverwrites(make(common.JobVariables, 0))
+	err := ex.prepareOverwrites(make(common.JobVariables, 0))
 	assert.NoError(t, err)
 
 	err = ex.setupBuildPod(context.Background(), nil)
@@ -791,12 +784,12 @@ func testSetupBuildPodServiceCreationErrorFeatureFlag(t *testing.T, featureFlagN
 }
 
 func testSetupBuildPodFailureGetPullPolicyFeatureFlag(t *testing.T, featureFlagName string, featureFlagValue bool) {
-	for _, failOnImage := range []string{
-		"test-service",
-		"test-helper",
-		"test-build",
+	for _, failOnContainer := range []string{
+		"svc-0",
+		buildContainerName,
+		helperContainerName,
 	} {
-		t.Run(failOnImage, func(t *testing.T) {
+		t.Run(failOnContainer, func(t *testing.T) {
 			runnerConfig := common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -812,31 +805,29 @@ func testSetupBuildPodFailureGetPullPolicyFeatureFlag(t *testing.T, featureFlagN
 			mockPullManager := &pull.MockManager{}
 			defer mockPullManager.AssertExpectations(t)
 
-			e := executor{
-				options: &kubernetesOptions{
-					Image: common.Image{
-						Name: "test-build",
-					},
-					Services: common.Services{
-						{
-							Name: "test-service",
-						},
+			e := newExecutor()
+			e.options = &kubernetesOptions{
+				Image: common.Image{
+					Name: "test-build",
+				},
+				Services: common.Services{
+					{
+						Name: "test-service",
 					},
 				},
-				AbstractExecutor: executors.AbstractExecutor{
-					Config:     runnerConfig,
-					BuildShell: &common.ShellConfiguration{},
-					Build: &common.Build{
-						JobResponse: common.JobResponse{},
-						Runner:      &runnerConfig,
-					},
-				},
-				featureChecker: mockFc,
-				pullManager:    mockPullManager,
 			}
+			e.AbstractExecutor.Config = runnerConfig
+			e.AbstractExecutor.BuildShell = &common.ShellConfiguration{}
+			e.AbstractExecutor.Build = &common.Build{
+				JobResponse: common.JobResponse{},
+				Runner:      &runnerConfig,
+			}
+			e.featureChecker = mockFc
+			e.pullManager = mockPullManager
+
 			buildtest.SetBuildFeatureFlag(e.Build, featureFlagName, featureFlagValue)
 
-			mockPullManager.On("GetPullPolicyFor", failOnImage).
+			mockPullManager.On("GetPullPolicyFor", failOnContainer).
 				Return(api.PullAlways, assert.AnError).
 				Once()
 
@@ -876,21 +867,11 @@ func testGetPodActiveDeadlineSecondsFeatureFlag(t *testing.T, featureFlagName st
 
 	for tn, tc := range tests {
 		t.Run(tn, func(t *testing.T) {
-			e := &executor{
-				AbstractExecutor: executors.AbstractExecutor{
-					ExecutorOptions: executorOptions,
-					Build: &common.Build{
-						JobResponse: common.JobResponse{
-							RunnerInfo: common.RunnerInfo{
-								Timeout: tc.timeoutSeconds,
-							},
-						},
-						Runner: &common.RunnerConfig{},
-					},
-					Config: common.RunnerConfig{
-						RunnerSettings: common.RunnerSettings{
-							Kubernetes: &common.KubernetesConfig{},
-						},
+			e := newExecutor()
+			e.AbstractExecutor.Build = &common.Build{
+				JobResponse: common.JobResponse{
+					RunnerInfo: common.RunnerInfo{
+						Timeout: tc.timeoutSeconds,
 					},
 				},
 			}
@@ -1019,10 +1000,8 @@ func TestCleanup(t *testing.T) {
 			Pod:      nil, // a failed POD create request will cause a nil Pod
 			Services: []api.Service{{ObjectMeta: objectMeta}},
 			ClientFunc: func(t *testing.T, req *http.Request) (*http.Response, error) {
-				switch p, m := req.URL.Path, req.Method; {
-				default:
-					return nil, fmt.Errorf("unexpected request. method: %s, path: %s", m, p)
-				}
+				p, m := req.URL.Path, req.Method
+				return nil, fmt.Errorf("unexpected request. method: %s, path: %s", m, p)
 			},
 			Error: false,
 		},
@@ -1037,34 +1016,6 @@ func TestCleanup(t *testing.T) {
 					return nil, fmt.Errorf("unexpected request. method: %s, path: %s", m, p)
 				}
 			},
-		},
-		{
-			Name: "Pod cleanup specifies GracePeriodSeconds with TerminationGracePeriodSeconds set",
-			Config: &common.KubernetesConfig{
-				TerminationGracePeriodSeconds: common.Int64Ptr(15),
-			},
-			ClientFunc: func(t *testing.T, req *http.Request) (*http.Response, error) {
-				switch p, m := req.URL.Path, req.Method; {
-				case m == http.MethodDelete && p == podsEndpointURI:
-					defer req.Body.Close()
-					b, err := io.ReadAll(req.Body)
-					if err != nil {
-						return nil, err
-					}
-
-					var opts metav1.DeleteOptions
-					err = json.Unmarshal(b, &opts)
-					if err != nil {
-						return nil, err
-					}
-
-					assert.EqualValues(t, common.Int64Ptr(15), opts.GracePeriodSeconds)
-					return fakeKubeDeleteResponse(http.StatusOK), nil
-				default:
-					return nil, fmt.Errorf("unexpected request. method: %s, path: %s", m, p)
-				}
-			},
-			Pod: &api.Pod{ObjectMeta: objectMeta},
 		},
 		{
 			Name: "Pod cleanup specifies GracePeriodSeconds with CleanupGracePeriodSeconds set",
@@ -1098,20 +1049,17 @@ func TestCleanup(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.Name, func(t *testing.T) {
-			ex := executor{
-				AbstractExecutor: executors.AbstractExecutor{
-					Context: context.Background(),
-				},
-				kubeClient: testKubernetesClient(
-					version,
-					fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
-						return test.ClientFunc(t, req)
-					}),
-				),
-				pod:         test.Pod,
-				credentials: test.Credentials,
-				services:    test.Services,
-			}
+			ex := newExecutor()
+			ex.AbstractExecutor.Context = context.Background()
+			ex.kubeClient = testKubernetesClient(
+				version,
+				fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+					return test.ClientFunc(t, req)
+				}),
+			)
+			ex.pod = test.Pod
+			ex.credentials = test.Credentials
+			ex.services = test.Services
 			ex.configurationOverwrites = &overwrites{namespace: "test-ns"}
 
 			errored := false
@@ -1129,7 +1077,7 @@ func TestCleanup(t *testing.T) {
 					},
 				},
 			}
-			ex.AbstractExecutor.BuildLogger = buildlogger.New(buildTrace, logrus.WithFields(logrus.Fields{}))
+			ex.AbstractExecutor.BuildLogger = buildlogger.New(buildTrace, logrus.WithFields(logrus.Fields{}), buildlogger.Options{})
 
 			if test.Config == nil {
 				test.Config = &common.KubernetesConfig{}
@@ -1151,11 +1099,20 @@ func TestCleanup(t *testing.T) {
 	}
 }
 
+// TestPrepare tests the prepare step.
+// They do so by running the Prepare step and then run certain assertions against the internal state of the executor,
+// most prominently comparing it to a artificially created, expected executor. To make this work, before we do that
+// comparison:
+//
+//   - we nil out some parts of the actually created executor
+//
+//   - we don't use the constructor function to create the executor, but use the struct directly, which gives us a
+//     "smaller"/"emptier" executor, which makes it easier to compare it with the actual one.
 func TestPrepare(t *testing.T) {
 	helperImageTag := "latest"
-	// common.REVISION is overridden at build time.
-	if common.REVISION != "HEAD" {
-		helperImageTag = common.REVISION
+	// common.VERSION is overridden at build time.
+	if common.VERSION != "development version" {
+		helperImageTag = helperimage.Version(common.VERSION)
 	}
 
 	defaultOverwrites := &overwrites{
@@ -1166,6 +1123,17 @@ func TestPrepare(t *testing.T) {
 		serviceRequests: api.ResourceList{},
 		buildRequests:   api.ResourceList{},
 		helperRequests:  api.ResourceList{},
+	}
+
+	getDefaultOverwritesWithNServices := func(n int) *overwrites {
+		overwrites := *defaultOverwrites
+		overwrites.explicitServiceLimits = make(map[string]api.ResourceList, n)
+		overwrites.explicitServiceRequests = make(map[string]api.ResourceList, n)
+		for i := 0; i < n; i++ {
+			overwrites.explicitServiceLimits[fmt.Sprintf("%s%d", serviceContainerPrefix, i)] = api.ResourceList{}
+			overwrites.explicitServiceRequests[fmt.Sprintf("%s%d", serviceContainerPrefix, i)] = api.ResourceList{}
+		}
+		return &overwrites
 	}
 
 	defaultHelperImage := helperimage.Info{
@@ -1189,7 +1157,7 @@ func TestPrepare(t *testing.T) {
 			nodeSelectorWindowsBuildLabel: os,
 		}
 	}
-	pwshHelperImage, err := helperimage.Get(helperImageTag, helperimage.Config{
+	pwshHelperImage, err := helperimage.Get(common.VERSION, helperimage.Config{
 		Architecture:  "x86_64",
 		OSType:        osType,
 		Shell:         shells.SNPwsh,
@@ -1212,12 +1180,15 @@ func TestPrepare(t *testing.T) {
 		}
 		if runtime.GOOS == helperimage.OSTypeWindows {
 			hi.OSType = helperimage.OSTypeWindows
-			hi.Name = ""
-			hi.Architecture = ""
-			hi.Tag = ""
+			hi.Name = "registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper"
+			hi.Architecture = "x86_64"
+			hi.Tag = "x86_64-latest-servercore1809"
 			hi.IsSupportingLocalImport = false
-			hi.Cmd = nil
+			hi.Cmd = []string{
+				"powershell", "-NoProfile", "-NoLogo", "-InputFormat", "text", "-OutputFormat", "text", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-",
+			}
 		}
+
 		return &executor{
 			options: &kubernetesOptions{
 				Image: common.Image{
@@ -1230,20 +1201,24 @@ func TestPrepare(t *testing.T) {
 	}
 
 	tests := []struct {
-		Name  string
-		Error string
+		Name    string
+		ErrorRE *regexp.Regexp
 
-		GlobalConfig *common.Config
-		RunnerConfig *common.RunnerConfig
-		Build        *common.Build
+		// if Precondition is set and returns false, the test-case is skipped with the message provided
+		Precondition func() (bool, string)
+
+		// Note: this RunnerConfig will be added to the Build before we run the test, there are not 2 different
+		// RunnerConfigs at play, this split is there to ease the preparation of the test cases.
+		RunnerConfig               *common.RunnerConfig
+		Build                      *common.Build
+		WindowsKernelVersionGetter func() string
 
 		Expected                *executor
 		ExpectedPullPolicy      api.PullPolicy
 		ExpectedSharedBuildsDir bool
 	}{
 		{
-			Name:         "all with limits",
-			GlobalConfig: &common.Config{},
+			Name: "all with limits",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -1274,7 +1249,6 @@ func TestPrepare(t *testing.T) {
 						{Key: "privileged", Value: "true"},
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -1296,8 +1270,7 @@ func TestPrepare(t *testing.T) {
 			ExpectedPullPolicy: api.PullIfNotPresent,
 		},
 		{
-			Name:         "all with limits and requests",
-			GlobalConfig: &common.Config{},
+			Name: "all with limits and requests",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -1339,7 +1312,6 @@ func TestPrepare(t *testing.T) {
 						{Key: ServiceAccountOverwriteVariableName, Value: "not-default"},
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -1361,9 +1333,10 @@ func TestPrepare(t *testing.T) {
 			},
 		},
 		{
-			Name:         "unmatched service account",
-			Error:        "couldn't prepare overwrites: provided value \"not-default\" does not match \"allowed-.*\"",
-			GlobalConfig: &common.Config{},
+			Name: "unmatched service account",
+			ErrorRE: regexp.MustCompile(regexp.QuoteMeta(
+				`couldn't prepare overwrites: provided value "not-default" does not match "allowed-.*"`,
+			)),
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -1404,12 +1377,10 @@ func TestPrepare(t *testing.T) {
 						{Key: ServiceAccountOverwriteVariableName, Value: "not-default"},
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 		},
 		{
-			Name:         "regexp match on service account and namespace",
-			GlobalConfig: &common.Config{},
+			Name: "regexp match on service account and namespace",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -1452,7 +1423,6 @@ func TestPrepare(t *testing.T) {
 						{Key: NamespaceOverwriteVariableName, Value: "new-namespace-name"},
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -1474,8 +1444,7 @@ func TestPrepare(t *testing.T) {
 			},
 		},
 		{
-			Name:         "regexp match on namespace",
-			GlobalConfig: &common.Config{},
+			Name: "regexp match on namespace",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -1497,7 +1466,6 @@ func TestPrepare(t *testing.T) {
 						{Key: NamespaceOverwriteVariableName, Value: "namespace-$CI_CONCURRENT_ID"},
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -1518,8 +1486,7 @@ func TestPrepare(t *testing.T) {
 			},
 		},
 		{
-			Name:         "minimal configuration",
-			GlobalConfig: &common.Config{},
+			Name: "minimal configuration",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -1534,7 +1501,6 @@ func TestPrepare(t *testing.T) {
 						Sha: "1234567890",
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -1547,8 +1513,47 @@ func TestPrepare(t *testing.T) {
 			},
 		},
 		{
-			Name:         "minimal configuration with pwsh shell",
-			GlobalConfig: &common.Config{},
+			Name: "minimal configuration with namespace isolation",
+			RunnerConfig: &common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						Image:           "test-image",
+						Host:            "test-server",
+						NamespacePerJob: true,
+					},
+				},
+			},
+			Build: &common.Build{
+				JobResponse: common.JobResponse{
+					GitInfo: common.GitInfo{
+						Sha: "1234567890",
+					},
+					Variables: []common.JobVariable{
+						// Try to bypass namespace isolation
+						{Key: NamespaceOverwriteVariableName, Value: "ci-job-42"},
+					},
+				},
+			},
+			Expected: &executor{
+				options: &kubernetesOptions{
+					Image: common.Image{
+						Name: "test-image",
+					},
+				},
+				configurationOverwrites: &overwrites{
+					namespace:       "ci-job-0",
+					serviceLimits:   api.ResourceList{},
+					buildLimits:     api.ResourceList{},
+					helperLimits:    api.ResourceList{},
+					serviceRequests: api.ResourceList{},
+					buildRequests:   api.ResourceList{},
+					helperRequests:  api.ResourceList{},
+				},
+				helperImageInfo: defaultHelperImage,
+			},
+		},
+		{
+			Name: "minimal configuration with pwsh shell",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Shell: shells.SNPwsh,
@@ -1565,7 +1570,6 @@ func TestPrepare(t *testing.T) {
 						Sha: "1234567890",
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -1587,8 +1591,7 @@ func TestPrepare(t *testing.T) {
 			},
 		},
 		{
-			Name:         "image and one service",
-			GlobalConfig: &common.Config{},
+			Name: "image and one service",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -1613,7 +1616,6 @@ func TestPrepare(t *testing.T) {
 						},
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -1629,13 +1631,12 @@ func TestPrepare(t *testing.T) {
 						},
 					},
 				},
-				configurationOverwrites: defaultOverwrites,
+				configurationOverwrites: getDefaultOverwritesWithNServices(1),
 				helperImageInfo:         defaultHelperImage,
 			},
 		},
 		{
-			Name:         "merge services",
-			GlobalConfig: &common.Config{},
+			Name: "merge services",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -1683,7 +1684,6 @@ func TestPrepare(t *testing.T) {
 						},
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -1721,13 +1721,415 @@ func TestPrepare(t *testing.T) {
 						},
 					},
 				},
-				configurationOverwrites: defaultOverwrites,
+				configurationOverwrites: getDefaultOverwritesWithNServices(2),
 				helperImageInfo:         defaultHelperImage,
 			},
 		},
 		{
-			Name:         "Default helper image",
-			GlobalConfig: &common.Config{},
+			Name: "all with limits and request and explicit services limits and requests",
+			RunnerConfig: &common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						Host:                                              "test-server",
+						ServiceCPULimitOverwriteMaxAllowed:                "500m",
+						ServiceCPULimit:                                   "100m",
+						ServiceCPURequestOverwriteMaxAllowed:              "500m",
+						ServiceCPURequest:                                 "50m",
+						ServiceMemoryLimitOverwriteMaxAllowed:             "1Gi",
+						ServiceMemoryLimit:                                "200Mi",
+						ServiceMemoryRequestOverwriteMaxAllowed:           "10Gi",
+						ServiceMemoryRequest:                              "100Mi",
+						ServiceEphemeralStorageLimitOverwriteMaxAllowed:   "10Gi",
+						ServiceEphemeralStorageLimit:                      "1Gi",
+						ServiceEphemeralStorageRequestOverwriteMaxAllowed: "10Gi",
+						ServiceEphemeralStorageRequest:                    "500Mi",
+					},
+				},
+			},
+			Build: &common.Build{
+				JobResponse: common.JobResponse{
+					GitInfo: common.GitInfo{
+						Sha: "1234567890",
+					},
+					Image: common.Image{
+						Name:       "test-image",
+						Entrypoint: []string{"/init", "run"},
+					},
+					Services: common.Services{
+						{
+							Name:       "test-service-explicit-overrides",
+							Alias:      "test-alias-0",
+							Entrypoint: []string{"/init", "run"},
+							Command:    []string{"application", "--debug"},
+							Variables: []common.JobVariable{
+								{
+									Key:   ServiceCPULimitOverwriteVariableValue,
+									Value: "200m",
+								},
+								{
+									Key:   ServiceCPURequestOverwriteVariableValue,
+									Value: "100m",
+								},
+								{
+									Key:   ServiceMemoryLimitOverwriteVariableValue,
+									Value: "300Mi",
+								},
+								{
+									Key:   ServiceMemoryRequestOverwriteVariableValue,
+									Value: "150Mi",
+								},
+								{
+									Key:   ServiceEphemeralStorageLimitOverwriteVariableValue,
+									Value: "2Gi",
+								},
+								{
+									Key:   ServiceEphemeralStorageRequestOverwriteVariableValue,
+									Value: "1Gi",
+								},
+							},
+						},
+						{
+							Name:       "test-service-without-explicit-overrides",
+							Alias:      "test-alias-1",
+							Entrypoint: []string{"/init", "run"},
+							Command:    []string{"application", "--debug"},
+						},
+					},
+				},
+			},
+			Expected: &executor{
+				options: &kubernetesOptions{
+					Image: common.Image{
+						Name:       "test-image",
+						Entrypoint: []string{"/init", "run"},
+					},
+					Services: common.Services{
+						{
+							Name:       "test-service-explicit-overrides",
+							Alias:      "test-alias-0",
+							Entrypoint: []string{"/init", "run"},
+							Command:    []string{"application", "--debug"},
+							Variables: []common.JobVariable{
+								{
+									Key:   ServiceCPULimitOverwriteVariableValue,
+									Value: "200m",
+								},
+								{
+									Key:   ServiceCPURequestOverwriteVariableValue,
+									Value: "100m",
+								},
+								{
+									Key:   ServiceMemoryLimitOverwriteVariableValue,
+									Value: "300Mi",
+								},
+								{
+									Key:   ServiceMemoryRequestOverwriteVariableValue,
+									Value: "150Mi",
+								},
+								{
+									Key:   ServiceEphemeralStorageLimitOverwriteVariableValue,
+									Value: "2Gi",
+								},
+								{
+									Key:   ServiceEphemeralStorageRequestOverwriteVariableValue,
+									Value: "1Gi",
+								},
+							},
+						},
+						{
+							Name:       "test-service-without-explicit-overrides",
+							Alias:      "test-alias-1",
+							Entrypoint: []string{"/init", "run"},
+							Command:    []string{"application", "--debug"},
+						},
+					},
+				},
+				configurationOverwrites: &overwrites{
+					namespace:       "default",
+					serviceLimits:   mustCreateResourceList(t, "100m", "200Mi", "1Gi"),
+					buildLimits:     api.ResourceList{},
+					helperLimits:    api.ResourceList{},
+					serviceRequests: mustCreateResourceList(t, "50m", "100Mi", "500Mi"),
+					buildRequests:   api.ResourceList{},
+					helperRequests:  api.ResourceList{},
+					explicitServiceLimits: map[string]api.ResourceList{
+						fmt.Sprintf("%s%d", serviceContainerPrefix, 0): mustCreateResourceList(t, "200m", "300Mi", "2Gi"),
+						fmt.Sprintf("%s%d", serviceContainerPrefix, 1): mustCreateResourceList(t, "100m", "200Mi", "1Gi"),
+					},
+					explicitServiceRequests: map[string]api.ResourceList{
+						fmt.Sprintf("%s%d", serviceContainerPrefix, 0): mustCreateResourceList(t, "100m", "150Mi", "1Gi"),
+						fmt.Sprintf("%s%d", serviceContainerPrefix, 1): mustCreateResourceList(t, "50m", "100Mi", "500Mi"),
+					},
+				},
+				helperImageInfo: defaultHelperImage,
+			},
+		},
+		{
+			Name: "all with limits and request and explicit services limits and requests without max override",
+			RunnerConfig: &common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						Host:                           "test-server",
+						ServiceCPULimit:                "100m",
+						ServiceCPURequest:              "50m",
+						ServiceMemoryLimit:             "200Mi",
+						ServiceMemoryRequest:           "100Mi",
+						ServiceEphemeralStorageLimit:   "1Gi",
+						ServiceEphemeralStorageRequest: "500Mi",
+					},
+				},
+			},
+			Build: &common.Build{
+				JobResponse: common.JobResponse{
+					GitInfo: common.GitInfo{
+						Sha: "1234567890",
+					},
+					Image: common.Image{
+						Name:       "test-image",
+						Entrypoint: []string{"/init", "run"},
+					},
+					Services: common.Services{
+						{
+							Name:       "test-service-explicit-overrides",
+							Alias:      "test-alias-0",
+							Entrypoint: []string{"/init", "run"},
+							Command:    []string{"application", "--debug"},
+							Variables: []common.JobVariable{
+								{
+									Key:   ServiceCPULimitOverwriteVariableValue,
+									Value: "200m",
+								},
+								{
+									Key:   ServiceCPURequestOverwriteVariableValue,
+									Value: "100m",
+								},
+								{
+									Key:   ServiceMemoryLimitOverwriteVariableValue,
+									Value: "300Mi",
+								},
+								{
+									Key:   ServiceMemoryRequestOverwriteVariableValue,
+									Value: "150Mi",
+								},
+								{
+									Key:   ServiceEphemeralStorageLimitOverwriteVariableValue,
+									Value: "2Gi",
+								},
+								{
+									Key:   ServiceEphemeralStorageRequestOverwriteVariableValue,
+									Value: "1Gi",
+								},
+							},
+						},
+						{
+							Name:       "test-service-without-explicit-overrides",
+							Alias:      "test-alias-1",
+							Entrypoint: []string{"/init", "run"},
+							Command:    []string{"application", "--debug"},
+						},
+					},
+				},
+			},
+			Expected: &executor{
+				options: &kubernetesOptions{
+					Image: common.Image{
+						Name:       "test-image",
+						Entrypoint: []string{"/init", "run"},
+					},
+					Services: common.Services{
+						{
+							Name:       "test-service-explicit-overrides",
+							Alias:      "test-alias-0",
+							Entrypoint: []string{"/init", "run"},
+							Command:    []string{"application", "--debug"},
+							Variables: []common.JobVariable{
+								{
+									Key:   ServiceCPULimitOverwriteVariableValue,
+									Value: "200m",
+								},
+								{
+									Key:   ServiceCPURequestOverwriteVariableValue,
+									Value: "100m",
+								},
+								{
+									Key:   ServiceMemoryLimitOverwriteVariableValue,
+									Value: "300Mi",
+								},
+								{
+									Key:   ServiceMemoryRequestOverwriteVariableValue,
+									Value: "150Mi",
+								},
+								{
+									Key:   ServiceEphemeralStorageLimitOverwriteVariableValue,
+									Value: "2Gi",
+								},
+								{
+									Key:   ServiceEphemeralStorageRequestOverwriteVariableValue,
+									Value: "1Gi",
+								},
+							},
+						},
+						{
+							Name:       "test-service-without-explicit-overrides",
+							Alias:      "test-alias-1",
+							Entrypoint: []string{"/init", "run"},
+							Command:    []string{"application", "--debug"},
+						},
+					},
+				},
+				configurationOverwrites: &overwrites{
+					namespace:       "default",
+					serviceLimits:   mustCreateResourceList(t, "100m", "200Mi", "1Gi"),
+					buildLimits:     api.ResourceList{},
+					helperLimits:    api.ResourceList{},
+					serviceRequests: mustCreateResourceList(t, "50m", "100Mi", "500Mi"),
+					buildRequests:   api.ResourceList{},
+					helperRequests:  api.ResourceList{},
+					// Explicit service limits and requests are not set because the max override is not set.
+					// Default is used.
+					explicitServiceLimits: map[string]api.ResourceList{
+						fmt.Sprintf("%s%d", serviceContainerPrefix, 0): mustCreateResourceList(t, "100m", "200Mi", "1Gi"),
+						fmt.Sprintf("%s%d", serviceContainerPrefix, 1): mustCreateResourceList(t, "100m", "200Mi", "1Gi"),
+					},
+					explicitServiceRequests: map[string]api.ResourceList{
+						fmt.Sprintf("%s%d", serviceContainerPrefix, 0): mustCreateResourceList(t, "50m", "100Mi", "500Mi"),
+						fmt.Sprintf("%s%d", serviceContainerPrefix, 1): mustCreateResourceList(t, "50m", "100Mi", "500Mi"),
+					},
+				},
+				helperImageInfo: defaultHelperImage,
+			},
+		},
+		{
+			Name: "all with limits and request and explicit services limits and requests without max override and without default values",
+			RunnerConfig: &common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						Host: "test-server",
+					},
+				},
+			},
+			Build: &common.Build{
+				JobResponse: common.JobResponse{
+					GitInfo: common.GitInfo{
+						Sha: "1234567890",
+					},
+					Image: common.Image{
+						Name:       "test-image",
+						Entrypoint: []string{"/init", "run"},
+					},
+					Services: common.Services{
+						{
+							Name:       "test-service-explicit-overrides",
+							Alias:      "test-alias-0",
+							Entrypoint: []string{"/init", "run"},
+							Command:    []string{"application", "--debug"},
+							Variables: []common.JobVariable{
+								{
+									Key:   ServiceCPULimitOverwriteVariableValue,
+									Value: "200m",
+								},
+								{
+									Key:   ServiceCPURequestOverwriteVariableValue,
+									Value: "100m",
+								},
+								{
+									Key:   ServiceMemoryLimitOverwriteVariableValue,
+									Value: "300Mi",
+								},
+								{
+									Key:   ServiceMemoryRequestOverwriteVariableValue,
+									Value: "150Mi",
+								},
+								{
+									Key:   ServiceEphemeralStorageLimitOverwriteVariableValue,
+									Value: "2Gi",
+								},
+								{
+									Key:   ServiceEphemeralStorageRequestOverwriteVariableValue,
+									Value: "1Gi",
+								},
+							},
+						},
+						{
+							Name:       "test-service-without-explicit-overrides",
+							Alias:      "test-alias-1",
+							Entrypoint: []string{"/init", "run"},
+							Command:    []string{"application", "--debug"},
+						},
+					},
+				},
+			},
+			Expected: &executor{
+				options: &kubernetesOptions{
+					Image: common.Image{
+						Name:       "test-image",
+						Entrypoint: []string{"/init", "run"},
+					},
+					Services: common.Services{
+						{
+							Name:       "test-service-explicit-overrides",
+							Alias:      "test-alias-0",
+							Entrypoint: []string{"/init", "run"},
+							Command:    []string{"application", "--debug"},
+							Variables: []common.JobVariable{
+								{
+									Key:   ServiceCPULimitOverwriteVariableValue,
+									Value: "200m",
+								},
+								{
+									Key:   ServiceCPURequestOverwriteVariableValue,
+									Value: "100m",
+								},
+								{
+									Key:   ServiceMemoryLimitOverwriteVariableValue,
+									Value: "300Mi",
+								},
+								{
+									Key:   ServiceMemoryRequestOverwriteVariableValue,
+									Value: "150Mi",
+								},
+								{
+									Key:   ServiceEphemeralStorageLimitOverwriteVariableValue,
+									Value: "2Gi",
+								},
+								{
+									Key:   ServiceEphemeralStorageRequestOverwriteVariableValue,
+									Value: "1Gi",
+								},
+							},
+						},
+						{
+							Name:       "test-service-without-explicit-overrides",
+							Alias:      "test-alias-1",
+							Entrypoint: []string{"/init", "run"},
+							Command:    []string{"application", "--debug"},
+						},
+					},
+				},
+				configurationOverwrites: &overwrites{
+					namespace:       "default",
+					serviceLimits:   api.ResourceList{},
+					buildLimits:     api.ResourceList{},
+					helperLimits:    api.ResourceList{},
+					serviceRequests: api.ResourceList{},
+					buildRequests:   api.ResourceList{},
+					helperRequests:  api.ResourceList{},
+					// Explicit service limits and requests are not set because the max override is not set
+					// nil is used since default is not defined
+					explicitServiceLimits: map[string]api.ResourceList{
+						fmt.Sprintf("%s%d", serviceContainerPrefix, 0): mustCreateResourceList(t, "", "", ""),
+						fmt.Sprintf("%s%d", serviceContainerPrefix, 1): mustCreateResourceList(t, "", "", ""),
+					},
+					explicitServiceRequests: map[string]api.ResourceList{
+						fmt.Sprintf("%s%d", serviceContainerPrefix, 0): mustCreateResourceList(t, "", "", ""),
+						fmt.Sprintf("%s%d", serviceContainerPrefix, 1): mustCreateResourceList(t, "", "", ""),
+					},
+				},
+				helperImageInfo: defaultHelperImage,
+			},
+		},
+		{
+			Name: "Default helper image",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -1741,7 +2143,6 @@ func TestPrepare(t *testing.T) {
 						Name: "test-image",
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -1754,8 +2155,7 @@ func TestPrepare(t *testing.T) {
 			},
 		},
 		{
-			Name:         "helper image with ubuntu flavour default registry",
-			GlobalConfig: &common.Config{},
+			Name: "helper image with ubuntu flavour default registry",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -1770,7 +2170,6 @@ func TestPrepare(t *testing.T) {
 						Name: "test-image",
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -1790,8 +2189,7 @@ func TestPrepare(t *testing.T) {
 			},
 		},
 		{
-			Name:         "helper image from node selector (linux, arm)",
-			GlobalConfig: &common.Config{},
+			Name: "helper image from node selector (linux, arm)",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -1809,7 +2207,6 @@ func TestPrepare(t *testing.T) {
 						Name: "test-image",
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -1841,8 +2238,7 @@ func TestPrepare(t *testing.T) {
 			},
 		},
 		{
-			Name:         "helper image from node selector (windows, amd64)",
-			GlobalConfig: &common.Config{},
+			Name: "helper image from node selector (windows, amd64)",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -1862,7 +2258,6 @@ func TestPrepare(t *testing.T) {
 						Name: "test-image",
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -1902,21 +2297,20 @@ func TestPrepare(t *testing.T) {
 						"-ExecutionPolicy",
 						"Bypass",
 						"-EncodedCommand",
-						"JABPAHUAdABwAHUAdABFAG4AYwBvAGQAaQBuAGcAIAA9ACAAWwBjAG8AbgBzAG8AbABlAF0AOgA6AEkAbgBwAHUAdABFAG4AYwBvAGQAaQBuAGcAIAA9ACAAWwBjAG8AbgBzAG8AbABlAF0AOgA6AE8AdQB0AHAAdQB0AEUAbgBjAG8AZABpAG4AZwAgAD0AIABOAGUAdwAtAE8AYgBqAGUAYwB0ACAAUwB5AHMAdABlAG0ALgBUAGUAeAB0AC4AVQBUAEYAOABFAG4AYwBvAGQAaQBuAGcADQAKAHAAdwBzAGgAIAAtAEMAbwBtAG0AYQBuAGQAIAAtAA0ACgA=",
+						"JABPAHUAdABwAHUAdABFAG4AYwBvAGQAaQBuAGcAIAA9ACAAWwBjAG8AbgBzAG8AbABlAF0AOgA6AEkAbgBwAHUAdABFAG4AYwBvAGQAaQBuAGcAIAA9ACAAWwBjAG8AbgBzAG8AbABlAF0AOgA6AE8AdQB0AHAAdQB0AEUAbgBjAG8AZABpAG4AZwAgAD0AIABOAGUAdwAtAE8AYgBqAGUAYwB0ACAAUwB5AHMAdABlAG0ALgBUAGUAeAB0AC4AVQBUAEYAOABFAG4AYwBvAGQAaQBuAGcADQAKAHAAdwBzAGgAIAAtAE4AbwBQAHIAbwBmAGkAbABlACAALQBOAG8AbgBJAG4AdABlAHIAYQBjAHQAaQB2AGUAIAAtAEMAbwBtAG0AYQBuAGQAIAAtAA0ACgBpAGYAKAAhACQAPwApACAAewAgAEUAeABpAHQAIAAmAHsAaQBmACgAJABMAEEAUwBUAEUAWABJAFQAQwBPAEQARQApACAAewAkAEwAQQBTAFQARQBYAEkAVABDAE8ARABFAH0AIABlAGwAcwBlACAAewAxAH0AfQAgAH0A",
 					},
 				},
 			},
 		},
 		{
-			Name:         "helper image from node selector (unknown)",
-			GlobalConfig: &common.Config{},
+			Name: "helper image from node selector (unknown)",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
 						Host: "test-server",
 						NodeSelector: map[string]string{
 							api.LabelArchStable: "riscv64",
-							api.LabelOSStable:   "freebsd",
+							api.LabelOSStable:   "unknown",
 						},
 					},
 				},
@@ -1927,7 +2321,6 @@ func TestPrepare(t *testing.T) {
 						Name: "test-image",
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -1938,11 +2331,12 @@ func TestPrepare(t *testing.T) {
 				configurationOverwrites: defaultOverwrites,
 				helperImageInfo:         helperimage.Info{},
 			},
-			Error: `prepare helper image: unsupported OSType "freebsd"`,
+			ErrorRE: regexp.MustCompile(regexp.QuoteMeta(
+				`prepare helper image: unsupported OSType "unknown"`,
+			)),
 		},
 		{
-			Name:         "helper image from node selector overrides (linux+amd overwritten to linux+arm)",
-			GlobalConfig: &common.Config{},
+			Name: "helper image from node selector overrides (linux+amd overwritten to linux+arm)",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -1964,7 +2358,6 @@ func TestPrepare(t *testing.T) {
 						{Key: NodeSelectorOverwriteVariablePrefix + "ARCH", Value: api.LabelArchStable + "=arm64"},
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -1996,8 +2389,7 @@ func TestPrepare(t *testing.T) {
 			},
 		},
 		{
-			Name:         "builds dir default",
-			GlobalConfig: &common.Config{},
+			Name: "builds dir default",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -2005,9 +2397,6 @@ func TestPrepare(t *testing.T) {
 						Host:  "test-server",
 					},
 				},
-			},
-			Build: &common.Build{
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -2021,8 +2410,7 @@ func TestPrepare(t *testing.T) {
 			ExpectedSharedBuildsDir: false,
 		},
 		{
-			Name:         "builds dir user specified empty_dir",
-			GlobalConfig: &common.Config{},
+			Name: "builds dir user specified empty_dir",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -2041,9 +2429,6 @@ func TestPrepare(t *testing.T) {
 					},
 				},
 			},
-			Build: &common.Build{
-				Runner: &common.RunnerConfig{},
-			},
 			Expected: &executor{
 				options: &kubernetesOptions{
 					Image: common.Image{
@@ -2056,8 +2441,7 @@ func TestPrepare(t *testing.T) {
 			ExpectedSharedBuildsDir: false,
 		},
 		{
-			Name:         "builds dir user specified host_path",
-			GlobalConfig: &common.Config{},
+			Name: "builds dir user specified host_path",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -2075,9 +2459,6 @@ func TestPrepare(t *testing.T) {
 					},
 				},
 			},
-			Build: &common.Build{
-				Runner: &common.RunnerConfig{},
-			},
 			Expected: &executor{
 				options: &kubernetesOptions{
 					Image: common.Image{
@@ -2090,8 +2471,7 @@ func TestPrepare(t *testing.T) {
 			ExpectedSharedBuildsDir: true,
 		},
 		{
-			Name:         "builds dir user specified pvc",
-			GlobalConfig: &common.Config{},
+			Name: "builds dir user specified pvc",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -2108,9 +2488,6 @@ func TestPrepare(t *testing.T) {
 					},
 				},
 			},
-			Build: &common.Build{
-				Runner: &common.RunnerConfig{},
-			},
 			Expected: &executor{
 				options: &kubernetesOptions{
 					Image: common.Image{
@@ -2123,8 +2500,7 @@ func TestPrepare(t *testing.T) {
 			ExpectedSharedBuildsDir: true,
 		},
 		{
-			Name:         "runner pull policy is one of allowed pull policies",
-			GlobalConfig: &common.Config{},
+			Name: "runner pull policy is one of allowed pull policies",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -2141,7 +2517,6 @@ func TestPrepare(t *testing.T) {
 						Sha: "1234567890",
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -2155,8 +2530,7 @@ func TestPrepare(t *testing.T) {
 			ExpectedPullPolicy: api.PullNever,
 		},
 		{
-			Name:         "runner pull policy is not one of allowed pull policies",
-			GlobalConfig: &common.Config{},
+			Name: "runner pull policy is not one of allowed pull policies",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -2176,18 +2550,18 @@ func TestPrepare(t *testing.T) {
 						Sha: "1234567890",
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				configurationOverwrites: defaultOverwrites,
 				helperImageInfo:         defaultHelperImage,
 			},
-			Error: "failed to pull image 'test-image': " +
-				fmt.Sprintf(common.IncompatiblePullPolicy, "[IfNotPresent]", "Runner config", "[Always Never]"),
+			ErrorRE: regexp.MustCompile(
+				`invalid pull policy for container "(build|helper|init-permissions)": ` +
+					regexp.QuoteMeta(fmt.Sprintf(common.IncompatiblePullPolicy, "[IfNotPresent]", "Runner config", "[Always Never]")),
+			),
 		},
 		{
-			Name:         "image pull policy is one of allowed pull policies",
-			GlobalConfig: &common.Config{},
+			Name: "image pull policy is one of allowed pull policies",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -2206,7 +2580,6 @@ func TestPrepare(t *testing.T) {
 						PullPolicies: []common.DockerPullPolicy{common.PullPolicyNever},
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -2220,8 +2593,7 @@ func TestPrepare(t *testing.T) {
 			ExpectedPullPolicy: api.PullNever,
 		},
 		{
-			Name:         "image pull policy is not one of allowed pull policies",
-			GlobalConfig: &common.Config{},
+			Name: "image pull policy is not one of allowed pull policies",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -2241,18 +2613,18 @@ func TestPrepare(t *testing.T) {
 						PullPolicies: []common.DockerPullPolicy{common.PullPolicyIfNotPresent},
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				configurationOverwrites: defaultOverwrites,
 				helperImageInfo:         defaultHelperImage,
 			},
-			Error: "failed to pull image 'test-image': " +
-				fmt.Sprintf(common.IncompatiblePullPolicy, "[IfNotPresent]", "GitLab pipeline config", "[Always Never]"),
+			ErrorRE: regexp.MustCompile(
+				`invalid pull policy for container "(build|helper|init-permissions)": ` +
+					regexp.QuoteMeta(fmt.Sprintf(common.IncompatiblePullPolicy, "[IfNotPresent]", "GitLab pipeline config", "[Always Never]")),
+			),
 		},
 		{
-			Name:         "both runner and image pull policies are defined",
-			GlobalConfig: &common.Config{},
+			Name: "both runner and image pull policies are defined",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -2276,7 +2648,6 @@ func TestPrepare(t *testing.T) {
 						PullPolicies: []common.DockerPullPolicy{common.PullPolicyIfNotPresent},
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -2290,8 +2661,7 @@ func TestPrepare(t *testing.T) {
 			ExpectedPullPolicy: api.PullIfNotPresent,
 		},
 		{
-			Name:         "one of allowed pull policies is invalid",
-			GlobalConfig: &common.Config{},
+			Name: "one of allowed pull policies is invalid",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -2308,7 +2678,6 @@ func TestPrepare(t *testing.T) {
 						Sha: "1234567890",
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -2319,11 +2688,12 @@ func TestPrepare(t *testing.T) {
 				configurationOverwrites: defaultOverwrites,
 				helperImageInfo:         defaultHelperImage,
 			},
-			Error: "allowed_pull_policies config: unsupported pull policy: \"invalid\"",
+			ErrorRE: regexp.MustCompile(regexp.QuoteMeta(
+				`allowed_pull_policies config: unsupported pull policy: "invalid"`,
+			)),
 		},
 		{
-			Name:         "one of config pull policies is invalid",
-			GlobalConfig: &common.Config{},
+			Name: "one of config pull policies is invalid",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -2340,7 +2710,6 @@ func TestPrepare(t *testing.T) {
 						Sha: "1234567890",
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -2351,11 +2720,12 @@ func TestPrepare(t *testing.T) {
 				configurationOverwrites: defaultOverwrites,
 				helperImageInfo:         defaultHelperImage,
 			},
-			Error: "pull_policy config: unsupported pull policy: \"invalid\"",
+			ErrorRE: regexp.MustCompile(regexp.QuoteMeta(
+				`pull_policy config: unsupported pull policy: "invalid"`,
+			)),
 		},
 		{
-			Name:         "one of image pull policies is invalid",
-			GlobalConfig: &common.Config{},
+			Name: "one of image pull policies is invalid",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -2376,7 +2746,6 @@ func TestPrepare(t *testing.T) {
 						PullPolicies: []common.DockerPullPolicy{common.PullPolicyAlways, "invalid"},
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: &executor{
 				options: &kubernetesOptions{
@@ -2387,11 +2756,12 @@ func TestPrepare(t *testing.T) {
 				configurationOverwrites: defaultOverwrites,
 				helperImageInfo:         defaultHelperImage,
 			},
-			Error: "conversion to Kubernetes policy: unsupported pull policy: \"invalid\"",
+			ErrorRE: regexp.MustCompile(regexp.QuoteMeta(
+				`conversion to Kubernetes policy: unsupported pull policy: "invalid"`,
+			)),
 		},
 		{
-			Name:         "autoset helper arch and os",
-			GlobalConfig: &common.Config{},
+			Name: "autoset helper arch and os",
 			RunnerConfig: &common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
 					Kubernetes: &common.KubernetesConfig{
@@ -2400,6 +2770,10 @@ func TestPrepare(t *testing.T) {
 						HelperImageAutosetArchAndOS: true,
 					},
 				},
+			},
+			WindowsKernelVersionGetter: func() string {
+				// this should produce an executor with an auto-detected helper image config as per `getExecutorForHelperAutoset`
+				return "10.0.17763"
 			},
 			Build: &common.Build{
 				JobResponse: common.JobResponse{
@@ -2410,56 +2784,123 @@ func TestPrepare(t *testing.T) {
 						Name: "test-image",
 					},
 				},
-				Runner: &common.RunnerConfig{},
 			},
 			Expected: getExecutorForHelperAutoset(),
+		},
+		{
+			Name: "autoset helper arch and os on unsupported windows kernel",
+			Precondition: func() (bool, string) {
+				if runtime.GOOS != "windows" {
+					return false, "skipping test, because we are not running on windows but on " + runtime.GOOS
+				}
+				return true, ""
+			},
+			RunnerConfig: &common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						Image:                       "test-image",
+						Host:                        "test-server",
+						HelperImageAutosetArchAndOS: true,
+					},
+				},
+			},
+			WindowsKernelVersionGetter: func() string { return "unsupported-kernel-version" },
+			ErrorRE: regexp.MustCompile(regexp.QuoteMeta(
+				`prepare helper image: detecting base image: unsupported Windows version: unsupported-kernel-version`,
+			)),
+		},
+		{
+			Name: "autoset helper arch and os on non windows does not need windows kernel version",
+			Precondition: func() (bool, string) {
+				if runtime.GOOS == "windows" {
+					return false, "skipping test, because we are running on windows"
+				}
+				return true, ""
+			},
+			WindowsKernelVersionGetter: func() string {
+				panic("this should never be called on non-windows")
+			},
+			RunnerConfig: &common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						Image:                       "test-image",
+						Host:                        "test-server",
+						HelperImageAutosetArchAndOS: true,
+					},
+				},
+			},
+			Expected: &executor{
+				options: &kubernetesOptions{
+					Image: common.Image{
+						Name: "test-image",
+					},
+				},
+				configurationOverwrites: defaultOverwrites,
+				helperImageInfo:         defaultHelperImage,
+			},
 		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.Name, func(t *testing.T) {
-			e := &executor{
-				AbstractExecutor: executors.AbstractExecutor{
-					ExecutorOptions: executorOptions,
-				},
-				options: &kubernetesOptions{},
+			if precondition := test.Precondition; precondition != nil {
+				if shouldRun, msg := precondition(); !shouldRun {
+					t.Skip(msg)
+				}
 			}
+
+			testBuild := test.Build
+			if testBuild == nil {
+				testBuild = &common.Build{}
+			}
+			testBuild.Runner = test.RunnerConfig
+
+			e := newExecutor()
+			e.windowsKernelVersion = test.WindowsKernelVersionGetter
 
 			// TODO: handle the context properly with https://gitlab.com/gitlab-org/gitlab-runner/-/issues/27932
 			prepareOptions := common.ExecutorPrepareOptions{
-				Config:  test.RunnerConfig,
-				Build:   test.Build,
+				Config:  testBuild.Runner,
+				Build:   testBuild,
 				Context: context.TODO(),
 			}
-			prepareOptions.Build.Runner.Executor = common.ExecutorKubernetes
 
 			err := e.Prepare(prepareOptions)
 			if err != nil {
-				assert.False(t, test.Build.IsSharedEnv())
+				assert.False(t, testBuild.IsSharedEnv())
 			}
-			if test.Error != "" {
+			if test.ErrorRE != nil {
 				assert.Error(t, err)
-				assert.Contains(t, err.Error(), test.Error)
+				assert.Regexp(t, test.ErrorRE, err.Error())
 				return
 			}
+			require.NoError(t, err)
 
 			// Set this to nil so we aren't testing the functionality of the
 			// base AbstractExecutor's Prepare method
 			e.AbstractExecutor = executors.AbstractExecutor{}
 
-			pullPolicy, err := e.pullManager.GetPullPolicyFor(prepareOptions.Build.Image.Name)
+			pullPolicy, err := e.pullManager.GetPullPolicyFor(buildContainerName)
 			assert.NoError(t, err)
 			assert.Equal(t, test.ExpectedPullPolicy, pullPolicy)
 
 			sharedBuildsDir := e.isSharedBuildsDirRequired()
 			assert.Equal(t, test.ExpectedSharedBuildsDir, sharedBuildsDir)
 
+			// we deliberately set some things on the executor to nil, to make the comparison to the expected & artificially
+			// constructed executor succeed
 			e.kubeClient = nil
 			e.kubeConfig = nil
 			e.featureChecker = nil
 			e.pullManager = nil
 			e.requireDefaultBuildsDirVolume = nil
 			e.requireSharedBuildsDir = nil
+			e.newLogProcessor = nil
+			e.remoteProcessTerminated = nil
+			e.getKubeConfig = nil
+			e.newKubeClient = nil
+			e.windowsKernelVersion = nil
+			e.options.Image.PullPolicies = nil
 
 			assert.NoError(t, err)
 			assert.Equal(t, test.Expected, e)
@@ -2481,12 +2922,7 @@ func TestSetupDefaultExecutorOptions(t *testing.T) {
 
 	for os, tc := range tests {
 		t.Run(os, func(t *testing.T) {
-			e := &executor{
-				AbstractExecutor: executors.AbstractExecutor{
-					ExecutorOptions: executorOptions,
-				},
-			}
-
+			e := newExecutor()
 			e.setupDefaultExecutorOptions(os)
 			tc(t, e)
 		})
@@ -2586,26 +3022,15 @@ func TestSetupCredentials(t *testing.T) {
 
 	for testName, test := range tests {
 		t.Run(testName, func(t *testing.T) {
-			ex := executor{
-				kubeClient: testKubernetesClient(version, fake.CreateHTTPClient(fakeClientRoundTripper(test))),
-				options:    &kubernetesOptions{},
-				AbstractExecutor: executors.AbstractExecutor{
-					Config: common.RunnerConfig{
-						RunnerSettings: common.RunnerSettings{
-							Kubernetes: &common.KubernetesConfig{
-								Namespace: "default",
-							},
-						},
-					},
-					BuildShell: &common.ShellConfiguration{},
-					Build: &common.Build{
-						JobResponse: common.JobResponse{
-							Variables:   []common.JobVariable{},
-							Credentials: test.Credentials,
-						},
-						Runner: &common.RunnerConfig{},
-					},
+			ex := newExecutor()
+			ex.kubeClient = testKubernetesClient(version, fake.CreateHTTPClient(fakeClientRoundTripper(test)))
+			ex.AbstractExecutor.Config.RunnerSettings.Kubernetes.Namespace = "default"
+			ex.AbstractExecutor.Build = &common.Build{
+				JobResponse: common.JobResponse{
+					// Variables:   []common.JobVariable{},
+					Credentials: test.Credentials,
 				},
+				Runner: &common.RunnerConfig{},
 			}
 
 			if test.RunnerCredentials != nil {
@@ -2620,6 +3045,159 @@ func TestSetupCredentials(t *testing.T) {
 			assert.NoError(t, err)
 
 			err = ex.setupCredentials(context.Background())
+			assert.NoError(t, err)
+
+			if test.VerifyFn != nil {
+				assert.True(t, executed)
+			} else {
+				assert.False(t, executed)
+			}
+		})
+	}
+}
+
+func TestSetupBuildNamespace(t *testing.T) {
+	version, _ := testVersionAndCodec()
+
+	type testDef struct {
+		NamespaceIsolation bool
+		VerifyFn           func(*testing.T, testDef, *api.Namespace, string)
+	}
+	tests := map[string]testDef{
+		"namespace isolation disabled": {
+			// don't execute VerifyFn
+			NamespaceIsolation: false,
+			VerifyFn:           nil,
+		},
+		"namespace isolation enabled": {
+			NamespaceIsolation: true,
+			VerifyFn: func(t *testing.T, test testDef, namespace *api.Namespace, method string) {
+				assert.Equal(t, "ci-job-0", namespace.Name)
+				assert.Equal(t, http.MethodPost, method)
+			},
+		},
+	}
+
+	executed := false
+	fakeClientRoundTripper := func(test testDef) func(req *http.Request) (*http.Response, error) {
+		return func(req *http.Request) (resp *http.Response, err error) {
+			namespaceBytes, err := io.ReadAll(req.Body)
+			executed = true
+
+			if err != nil {
+				t.Errorf("failed to read request body: %s", err.Error())
+				return
+			}
+
+			n := new(api.Namespace)
+
+			err = json.Unmarshal(namespaceBytes, n)
+
+			if err != nil {
+				t.Errorf("error decoding namespace: %s", err.Error())
+				return
+			}
+
+			if test.VerifyFn != nil {
+				test.VerifyFn(t, test, n, req.Method)
+			}
+
+			resp = &http.Response{StatusCode: http.StatusOK, Body: FakeReadCloser{
+				Reader: bytes.NewBuffer(namespaceBytes),
+			}}
+			resp.Header = make(http.Header)
+			resp.Header.Add(common.ContentType, "application/json")
+
+			return
+		}
+	}
+
+	for testName, test := range tests {
+		t.Run(testName, func(t *testing.T) {
+			ex := newExecutor()
+			ex.kubeClient = testKubernetesClient(version, fake.CreateHTTPClient(fakeClientRoundTripper(test)))
+			ex.options = &kubernetesOptions{}
+			ex.AbstractExecutor.Config.RunnerSettings.Kubernetes.Image = "default-image"
+			ex.AbstractExecutor.Config.RunnerSettings.Kubernetes.NamespacePerJob = test.NamespaceIsolation
+			ex.AbstractExecutor.Build = &common.Build{}
+
+			executed = false
+
+			err := ex.prepareOverwrites(common.JobVariables{})
+			assert.NoError(t, err)
+			err = ex.checkDefaults()
+			assert.NoError(t, err)
+
+			err = ex.setupBuildNamespace(context.Background())
+			assert.NoError(t, err)
+
+			if test.VerifyFn != nil {
+				assert.True(t, executed)
+			} else {
+				assert.False(t, executed)
+			}
+		})
+	}
+}
+
+func TestTeardownBuildNamespace(t *testing.T) {
+	version, _ := testVersionAndCodec()
+
+	type testDef struct {
+		NamespaceIsolation bool
+		VerifyFn           func(*testing.T, testDef, string, string)
+	}
+	tests := map[string]testDef{
+		"namespace isolation disabled": {
+			// don't execute VerifyFn
+			NamespaceIsolation: false,
+			VerifyFn:           nil,
+		},
+		"namespace isolation enabled": {
+			NamespaceIsolation: true,
+			VerifyFn: func(t *testing.T, test testDef, namespace string, method string) {
+				assert.Equal(t, "ci-job-0", namespace)
+				assert.Equal(t, http.MethodDelete, method)
+			},
+		},
+	}
+
+	executed := false
+	fakeClientRoundTripper := func(test testDef) func(req *http.Request) (*http.Response, error) {
+		return func(req *http.Request) (resp *http.Response, err error) {
+			executed = true
+
+			pathSplit := strings.Split(req.URL.Path, "/")
+
+			if test.VerifyFn != nil {
+				test.VerifyFn(t, test, pathSplit[len(pathSplit)-1], req.Method)
+			}
+
+			resp = &http.Response{StatusCode: http.StatusOK}
+			resp.Header = make(http.Header)
+			resp.Header.Add(common.ContentType, "application/json")
+
+			return
+		}
+	}
+
+	for testName, test := range tests {
+		t.Run(testName, func(t *testing.T) {
+			ex := newExecutor()
+			ex.kubeClient = testKubernetesClient(version, fake.CreateHTTPClient(fakeClientRoundTripper(test)))
+			ex.options = &kubernetesOptions{}
+			ex.AbstractExecutor.Config.RunnerSettings.Kubernetes.Image = "default-image"
+			ex.AbstractExecutor.Config.RunnerSettings.Kubernetes.NamespacePerJob = test.NamespaceIsolation
+			ex.AbstractExecutor.Build = &common.Build{}
+
+			executed = false
+
+			err := ex.prepareOverwrites(common.JobVariables{})
+			assert.NoError(t, err)
+			err = ex.checkDefaults()
+			assert.NoError(t, err)
+
+			err = ex.teardownBuildNamespace(context.Background())
 			assert.NoError(t, err)
 
 			if test.VerifyFn != nil {
@@ -2683,19 +3261,9 @@ func TestServiceAccountExists(t *testing.T) {
 
 	for tn, tc := range tests {
 		t.Run(tn, func(t *testing.T) {
-			ex := executor{
-				kubeClient: testKubernetesClient(version, fake.CreateHTTPClient(tc.clientFunc)),
-				options:    &kubernetesOptions{},
-				AbstractExecutor: executors.AbstractExecutor{
-					Config: common.RunnerConfig{
-						RunnerSettings: common.RunnerSettings{
-							Kubernetes: &common.KubernetesConfig{
-								Namespace: namespace,
-							},
-						},
-					},
-				},
-			}
+			ex := newExecutor()
+			ex.kubeClient = testKubernetesClient(version, fake.CreateHTTPClient(tc.clientFunc))
+			ex.AbstractExecutor.Config.RunnerSettings.Kubernetes.Namespace = namespace
 
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second*30)
 			defer cancel()
@@ -2758,19 +3326,9 @@ func TestSecretExists(t *testing.T) {
 
 	for tn, tc := range tests {
 		t.Run(tn, func(t *testing.T) {
-			ex := executor{
-				kubeClient: testKubernetesClient(version, fake.CreateHTTPClient(tc.clientFunc)),
-				options:    &kubernetesOptions{},
-				AbstractExecutor: executors.AbstractExecutor{
-					Config: common.RunnerConfig{
-						RunnerSettings: common.RunnerSettings{
-							Kubernetes: &common.KubernetesConfig{
-								Namespace: DefaultResourceIdentifier,
-							},
-						},
-					},
-				},
-			}
+			ex := newExecutor()
+			ex.kubeClient = testKubernetesClient(version, fake.CreateHTTPClient(tc.clientFunc))
+			ex.AbstractExecutor.Config.RunnerSettings.Kubernetes.Namespace = DefaultResourceIdentifier
 
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second*30)
 			defer cancel()
@@ -2977,22 +3535,10 @@ func TestWaitForResources(t *testing.T) {
 
 	for tn, tc := range tests {
 		t.Run(tn, func(t *testing.T) {
-			ex := executor{
-				kubeClient: testKubernetesClient(version, fake.CreateHTTPClient(tc.clientFunc)),
-				options:    &kubernetesOptions{},
-				AbstractExecutor: executors.AbstractExecutor{
-					Config: common.RunnerConfig{
-						RunnerSettings: common.RunnerSettings{
-							Kubernetes: &common.KubernetesConfig{
-								Namespace:                            DefaultResourceIdentifier,
-								ServiceAccount:                       tc.serviceAccount,
-								ImagePullSecrets:                     tc.imagePullSecrets,
-								ResourceAvailabilityCheckMaxAttempts: 3,
-							},
-						},
-					},
-				},
-			}
+			ex := newExecutor()
+			ex.kubeClient = testKubernetesClient(version, fake.CreateHTTPClient(tc.clientFunc))
+			ex.AbstractExecutor.Config.RunnerSettings.Kubernetes.Namespace = DefaultResourceIdentifier
+			ex.AbstractExecutor.Config.RunnerSettings.Kubernetes.ResourceAvailabilityCheckMaxAttempts = 3
 
 			var err error
 
@@ -3203,6 +3749,22 @@ func TestSetupBuildPod(t *testing.T) {
 			},
 			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
 				secrets := []api.LocalObjectReference{{Name: "docker-registry-credentials"}}
+				assert.Equal(t, secrets, pod.Spec.ImagePullSecrets)
+			},
+		},
+		"uses image pull secrets from service account": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						ImagePullSecrets: []string{
+							"docker-registry-credentials",
+						},
+						UseServiceAccountImagePullSecrets: true,
+					},
+				},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				var secrets []api.LocalObjectReference
 				assert.Equal(t, secrets, pod.Spec.ImagePullSecrets)
 			},
 		},
@@ -3434,6 +3996,7 @@ func TestSetupBuildPod(t *testing.T) {
 							"custom.toleration=value":        "NoSchedule",
 							"empty.value=":                   "PreferNoSchedule",
 							"onlyKey":                        "",
+							"":                               "",
 						},
 					},
 				},
@@ -3462,6 +4025,56 @@ func TestSetupBuildPod(t *testing.T) {
 						Key:      "onlyKey",
 						Operator: api.TolerationOpExists,
 						Effect:   "",
+					},
+					{
+						Operator: api.TolerationOpExists,
+					},
+				}
+				assert.ElementsMatch(t, expectedTolerations, pod.Spec.Tolerations)
+			},
+		},
+		"support setting kubernetes pod taint tolerations via job variables": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						NodeTolerationsOverwriteAllowed: ".*",
+					},
+				},
+			},
+			Variables: []common.JobVariable{
+				{Key: "KUBERNETES_NODE_TOLERATIONS_1", Value: "node-role.kubernetes.io/master:NoSchedule", Public: true},
+				{Key: "KUBERNETES_NODE_TOLERATIONS_2", Value: "custom.toleration=value:NoSchedule", Public: true},
+				{Key: "KUBERNETES_NODE_TOLERATIONS_3", Value: "empty.value=:PreferNoSchedule", Public: true},
+				{Key: "KUBERNETES_NODE_TOLERATIONS_4", Value: "onlyKey:", Public: true},
+				{Key: "KUBERNETES_NODE_TOLERATIONS_5", Value: "", Public: true},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				expectedTolerations := []api.Toleration{
+					{
+						Key:      "node-role.kubernetes.io/master",
+						Operator: api.TolerationOpExists,
+						Effect:   api.TaintEffectNoSchedule,
+					},
+					{
+						Key:      "custom.toleration",
+						Operator: api.TolerationOpEqual,
+						Value:    "value",
+						Effect:   api.TaintEffectNoSchedule,
+					},
+					{
+
+						Key:      "empty.value",
+						Operator: api.TolerationOpEqual,
+						Value:    "",
+						Effect:   api.TaintEffectPreferNoSchedule,
+					},
+					{
+						Key:      "onlyKey",
+						Operator: api.TolerationOpExists,
+						Effect:   "",
+					},
+					{
+						Operator: api.TolerationOpExists,
 					},
 				}
 				assert.ElementsMatch(t, expectedTolerations, pod.Spec.Tolerations)
@@ -4873,22 +5486,6 @@ func TestSetupBuildPod(t *testing.T) {
 				assert.Contains(t, err.Error(), "cannot set owner-dependent relationship")
 			},
 		},
-		"supports TerminationGracePeriodSeconds": {
-			RunnerConfig: common.RunnerConfig{
-				RunnerSettings: common.RunnerSettings{
-					Kubernetes: &common.KubernetesConfig{
-						TerminationGracePeriodSeconds: common.Int64Ptr(10),
-					},
-				},
-			},
-			VerifyExecutorFn: func(t *testing.T, test setupBuildPodTestDef, e *executor) {
-				assert.EqualValues(
-					t,
-					test.RunnerConfig.Kubernetes.TerminationGracePeriodSeconds,
-					e.pod.Spec.TerminationGracePeriodSeconds,
-				)
-			},
-		},
 		"supports TerminationGracePeriodSeconds through PodTerminationGracePeriodSeconds": {
 			RunnerConfig: common.RunnerConfig{
 				RunnerSettings: common.RunnerSettings{
@@ -5026,16 +5623,44 @@ containers:
 				assert.Contains(t, names, "new-container")
 			},
 		},
+		"uses default AutomountServiceAccountToken for pod": {
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				assert.Nil(
+					t,
+					pod.Spec.AutomountServiceAccountToken,
+					"Pod AutomountServiceAccountToken should be empty",
+				)
+			},
+		},
+		"configures to enable AutomountServiceAccountToken for pod": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						AutomountServiceAccountToken: func(b bool) *bool { return &b }(true),
+					},
+				},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				assert.True(t, *pod.Spec.AutomountServiceAccountToken)
+			},
+		},
+		"configures to disable AutomountServiceAccountToken for pod": {
+			RunnerConfig: common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						AutomountServiceAccountToken: func(b bool) *bool { return &b }(false),
+					},
+				},
+			},
+			VerifyFn: func(t *testing.T, test setupBuildPodTestDef, pod *api.Pod) {
+				assert.False(t, *pod.Spec.AutomountServiceAccountToken)
+			},
+		},
 	}
 
 	for testName, test := range tests {
 		t.Run(testName, func(t *testing.T) {
 			ctx := context.Background()
-			helperImageInfo, err := helperimage.Get(common.REVISION, helperimage.Config{
-				OSType:       helperimage.OSTypeLinux,
-				Architecture: "amd64",
-			})
-			require.NoError(t, err)
 
 			vars := test.Variables
 			if vars == nil {
@@ -5071,25 +5696,21 @@ containers:
 			mockPullManager := &pull.MockManager{}
 			defer mockPullManager.AssertExpectations(t)
 
-			ex := executor{
-				kubeClient: testKubernetesClient(version, fake.CreateHTTPClient(rt.RoundTrip)),
-				options:    options,
-				AbstractExecutor: executors.AbstractExecutor{
-					Config:     test.RunnerConfig,
-					BuildShell: &common.ShellConfiguration{},
-					Build: &common.Build{
-						JobResponse: common.JobResponse{
-							Variables:   vars,
-							Credentials: creds,
-						},
-						Runner: &test.RunnerConfig,
-					},
-					ProxyPool: proxy.NewPool(),
+			ex := newExecutor()
+			ex.kubeClient = testKubernetesClient(version, fake.CreateHTTPClient(rt.RoundTrip))
+			ex.options = options
+			ex.AbstractExecutor.Config = test.RunnerConfig
+			ex.AbstractExecutor.BuildShell = &common.ShellConfiguration{}
+			ex.AbstractExecutor.Build = &common.Build{
+				JobResponse: common.JobResponse{
+					Variables:   vars,
+					Credentials: creds,
 				},
-				helperImageInfo: helperImageInfo,
-				featureChecker:  mockFc,
-				pullManager:     mockPullManager,
+				Runner: &test.RunnerConfig,
 			}
+			ex.AbstractExecutor.ProxyPool = proxy.NewPool()
+			ex.featureChecker = mockFc
+			ex.pullManager = mockPullManager
 
 			if ex.options.Image.Name == "" {
 				// Ensure we have a valid Docker image name in the configuration,
@@ -5098,25 +5719,25 @@ containers:
 			}
 
 			if test.PrepareFn != nil {
-				test.PrepareFn(t, test, &ex)
+				test.PrepareFn(t, test, ex)
 			}
 
 			if test.Options != nil && test.Options.Services != nil {
-				for _, service := range test.Options.Services {
-					mockPullManager.On("GetPullPolicyFor", service.Name).
+				for i := range test.Options.Services {
+					mockPullManager.On("GetPullPolicyFor", fmt.Sprintf("svc-%d", i)).
 						Return(api.PullAlways, nil).
 						Once()
 				}
 			}
 
-			mockPullManager.On("GetPullPolicyFor", ex.getHelperImage()).
+			mockPullManager.On("GetPullPolicyFor", helperContainerName).
 				Return(api.PullAlways, nil).
 				Maybe()
-			mockPullManager.On("GetPullPolicyFor", ex.options.Image.Name).
+			mockPullManager.On("GetPullPolicyFor", buildContainerName).
 				Return(api.PullAlways, nil).
 				Maybe()
 
-			err = ex.prepareOverwrites(test.Variables)
+			err := ex.prepareOverwrites(test.Variables)
 			assert.NoError(t, err, "error preparing overwrites")
 
 			if test.Credentials != nil {
@@ -5133,7 +5754,7 @@ containers:
 			}
 
 			if test.VerifyExecutorFn != nil {
-				test.VerifyExecutorFn(t, test, &ex)
+				test.VerifyExecutorFn(t, test, ex)
 			}
 		})
 	}
@@ -5231,7 +5852,7 @@ func TestProcessLogs(t *testing.T) {
 			tc.run(tc.lineCh, tc.errCh)
 
 			e := newExecutor()
-			e.BuildLogger = buildlogger.New(mockTrace, logrus.WithFields(logrus.Fields{}))
+			e.BuildLogger = buildlogger.New(mockTrace, logrus.WithFields(logrus.Fields{}), buildlogger.Options{})
 			e.pod = &api.Pod{}
 			e.pod.Name = "pod_name"
 			e.pod.Namespace = "namespace"
@@ -5385,20 +6006,17 @@ func TestRunAttachCheckPodStatus(t *testing.T) {
 
 			client := testKubernetesClient(version, fakeClient)
 
-			e := executor{}
-			e.Config = common.RunnerConfig{}
+			e := newExecutor()
 			e.Config.Kubernetes = &common.KubernetesConfig{
 				PollInterval: 1,
 				PollTimeout:  2,
 			}
 			e.kubeClient = client
-			e.remoteProcessTerminated = make(chan shells.StageCommandStatus)
-			e.BuildLogger = buildlogger.New(&common.Trace{Writer: os.Stdout}, logrus.WithFields(logrus.Fields{}))
 			e.pod = &api.Pod{}
 			e.pod.Name = "pod"
 			e.pod.Namespace = "namespace"
 
-			tt.verifyErr(t, e.watchPodStatus(ctx))
+			tt.verifyErr(t, e.watchPodStatus(ctx, checkExtendedPodStatusNoOp))
 		})
 	}
 }
@@ -5490,7 +6108,6 @@ func (f FakeBuildTrace) SetAbortFunc(cancelFunc context.CancelFunc)             
 func (f FakeBuildTrace) Abort() bool                                                                { return false }
 func (f FakeBuildTrace) SetFailuresCollector(fc common.FailuresCollector)                           {}
 func (f FakeBuildTrace) SetSupportedFailureReasonMapper(filter common.SupportedFailureReasonMapper) {}
-func (f FakeBuildTrace) SetMasked(opts common.MaskOptions)                                          {}
 func (f FakeBuildTrace) SetDebugModeEnabled(isEnabled bool)                                         {}
 func (f FakeBuildTrace) IsStdout() bool {
 	return false
@@ -5529,7 +6146,7 @@ func TestCommandTerminatedError_Is(t *testing.T) {
 }
 
 func TestExecutor_buildPermissionsInitContainer(t *testing.T) {
-	gitlabRegistry, err := helperimage.Get(common.REVISION, helperimage.Config{
+	gitlabRegistry, err := helperimage.Get(common.VERSION, helperimage.Config{
 		OSType:       helperimage.OSTypeLinux,
 		Architecture: "amd64",
 	})
@@ -5568,14 +6185,9 @@ func TestExecutor_buildPermissionsInitContainer(t *testing.T) {
 
 	for testName, tt := range tests {
 		t.Run(testName, func(t *testing.T) {
-			e := &executor{
-				AbstractExecutor: executors.AbstractExecutor{
-					ExecutorOptions: executorOptions,
-					Build: &common.Build{
-						Runner: &tt.config,
-					},
-					Config: tt.config,
-				},
+			e := newExecutor()
+			e.AbstractExecutor.Build = &common.Build{
+				Runner: &tt.config,
 			}
 
 			prepareOptions := common.ExecutorPrepareOptions{
@@ -5601,20 +6213,8 @@ func TestExecutor_buildPermissionsInitContainer_FailPullPolicy(t *testing.T) {
 	mockPullManager := &pull.MockManager{}
 	defer mockPullManager.AssertExpectations(t)
 
-	e := &executor{
-		AbstractExecutor: executors.AbstractExecutor{
-			ExecutorOptions: executorOptions,
-			Build: &common.Build{
-				Runner: &common.RunnerConfig{},
-			},
-			Config: common.RunnerConfig{
-				RunnerSettings: common.RunnerSettings{
-					Kubernetes: &common.KubernetesConfig{},
-				},
-			},
-		},
-		pullManager: mockPullManager,
-	}
+	e := newExecutor()
+	e.pullManager = mockPullManager
 
 	mockPullManager.On("GetPullPolicyFor", mock.Anything).
 		Return(api.PullAlways, assert.AnError).
@@ -5628,28 +6228,18 @@ func TestExecutor_buildPermissionsInitContainer_CheckResources(t *testing.T) {
 	mockPullManager := &pull.MockManager{}
 	cpu := resource.MustParse("1")
 	memory := resource.MustParse("1Gi")
-	e := &executor{
-		AbstractExecutor: executors.AbstractExecutor{
-			ExecutorOptions: executorOptions,
-			Build: &common.Build{
-				Runner: &common.RunnerConfig{},
-			},
-			Config: common.RunnerConfig{
-				RunnerSettings: common.RunnerSettings{
-					Kubernetes: &common.KubernetesConfig{},
-				},
-			},
+
+	e := newExecutor()
+	e.AbstractExecutor.Build = &common.Build{}
+	e.pullManager = mockPullManager
+	e.configurationOverwrites = &overwrites{
+		helperLimits: api.ResourceList{
+			"cpu":    cpu,
+			"memory": memory,
 		},
-		pullManager: mockPullManager,
-		configurationOverwrites: &overwrites{
-			helperLimits: api.ResourceList{
-				"cpu":    cpu,
-				"memory": memory,
-			},
-			helperRequests: api.ResourceList{
-				"cpu":    cpu,
-				"memory": memory,
-			},
+		helperRequests: api.ResourceList{
+			"cpu":    cpu,
+			"memory": memory,
 		},
 	}
 
@@ -5797,41 +6387,27 @@ func setupExecutor(shell string, successfulResponse common.JobResponse) *executo
 		},
 	}
 
-	return &executor{
-		helperImageInfo: helperimage.Info{
-			Cmd: []string{"custom", "command"},
-		},
-		AbstractExecutor: executors.AbstractExecutor{
-			ExecutorOptions: executors.ExecutorOptions{
-				DefaultBuildsDir: "/builds",
-				DefaultCacheDir:  "/cache",
-				Shell: common.ShellScriptInfo{
-					Shell: shell,
-					Build: build,
-				},
-			},
+	e := newExecutor()
+	e.helperImageInfo = helperimage.Info{
+		Cmd: []string{"custom", "command"},
+	}
+	e.AbstractExecutor.Build = build
+	e.AbstractExecutor.ExecutorOptions = executors.ExecutorOptions{
+		DefaultBuildsDir: "/builds",
+		DefaultCacheDir:  "/cache",
+		Shell: common.ShellScriptInfo{
+			Shell: shell,
 			Build: build,
 		},
 	}
+	return e
 }
 
 func TestLifecyclePrepare(t *testing.T) {
 	initExecutor := func(lifecycleCfg common.KubernetesContainerLifecyle) *executor {
-		return &executor{
-			AbstractExecutor: executors.AbstractExecutor{
-				ExecutorOptions: executorOptions,
-				Build: &common.Build{
-					Runner: &common.RunnerConfig{},
-				},
-				Config: common.RunnerConfig{
-					RunnerSettings: common.RunnerSettings{
-						Kubernetes: &common.KubernetesConfig{
-							ContainerLifecycle: lifecycleCfg,
-						},
-					},
-				},
-			},
-		}
+		e := newExecutor()
+		e.AbstractExecutor.Config.RunnerSettings.Kubernetes.ContainerLifecycle = lifecycleCfg
+		return e
 	}
 
 	execHandler := &api.ExecAction{
@@ -5971,6 +6547,116 @@ func TestLifecyclePrepare(t *testing.T) {
 
 			if tt.validateHookHandler != nil {
 				tt.validateHookHandler(t, lifecycle)
+			}
+		})
+	}
+}
+
+func TestScriptsBaseDir(t *testing.T) {
+	tests := map[string]struct {
+		base_dir      string
+		expected_path string
+	}{
+		"scripts_base_dir not set or empty": {
+			base_dir:      "",
+			expected_path: "/scripts-0-0",
+		},
+		"scripts_base_dir set": {
+			base_dir:      "/tmp",
+			expected_path: "/tmp/scripts-0-0",
+		},
+		"scripts_base_dir trailing slash": {
+			base_dir:      "/tmp/",
+			expected_path: "/tmp/scripts-0-0",
+		},
+		"scripts_base_dir multiple trailing slash": {
+			base_dir:      "/tmp//",
+			expected_path: "/tmp/scripts-0-0",
+		},
+	}
+	mockPullManager := &pull.MockManager{}
+	mockPullManager.On("GetPullPolicyFor", mock.Anything).
+		Return(api.PullAlways, nil).
+		Times(4)
+
+	defer mockPullManager.AssertExpectations(t)
+
+	executor := newExecutor()
+	executor.pullManager = mockPullManager
+	executor.Build = &common.Build{
+		Runner: new(common.RunnerConfig),
+	}
+	executor.Config.Kubernetes = new(common.KubernetesConfig)
+
+	for tn, tt := range tests {
+		t.Run(tn, func(t *testing.T) {
+			executor.Config.Kubernetes.ScriptsBaseDir = tt.base_dir
+			opts := containerBuildOpts{
+				name: buildContainerName,
+			}
+			container, err := executor.buildContainer(opts)
+			require.NoError(t, err)
+			for _, mount := range container.VolumeMounts {
+				if mount.Name != "scripts" {
+					continue
+				}
+				assert.Equal(t, tt.expected_path, mount.MountPath)
+				break
+			}
+		})
+	}
+}
+
+func TestLogsBaseDir(t *testing.T) {
+	tests := map[string]struct {
+		base_dir      string
+		expected_path string
+	}{
+		"logs_base_dir not set or empty": {
+			base_dir:      "",
+			expected_path: "/logs-0-0",
+		},
+		"logs_base_dir set": {
+			base_dir:      "/tmp",
+			expected_path: "/tmp/logs-0-0",
+		},
+		"logs_base_dir trailing slash": {
+			base_dir:      "/tmp/",
+			expected_path: "/tmp/logs-0-0",
+		},
+		"logs_base_dir multiple trailing slash": {
+			base_dir:      "/tmp//",
+			expected_path: "/tmp/logs-0-0",
+		},
+	}
+	mockPullManager := &pull.MockManager{}
+	mockPullManager.On("GetPullPolicyFor", mock.Anything).
+		Return(api.PullAlways, nil).
+		Times(4)
+
+	defer mockPullManager.AssertExpectations(t)
+
+	executor := newExecutor()
+	executor.pullManager = mockPullManager
+	executor.Build = &common.Build{
+		Runner: new(common.RunnerConfig),
+	}
+	executor.Config.Kubernetes = new(common.KubernetesConfig)
+
+	for tn, tt := range tests {
+		t.Run(tn, func(t *testing.T) {
+			executor.Config.Kubernetes.LogsBaseDir = tt.base_dir
+			opts := containerBuildOpts{
+				name: buildContainerName,
+			}
+			container, err := executor.buildContainer(opts)
+			require.NoError(t, err)
+			for _, mount := range container.VolumeMounts {
+				if mount.Name != "logs" {
+					continue
+				}
+				assert.Equal(t, tt.expected_path, mount.MountPath)
+				break
 			}
 		})
 	}
@@ -6129,11 +6815,29 @@ func Test_Executor_captureContainerLogs(t *testing.T) {
 	)
 
 	fakeRoundTripper := func(body io.ReadCloser, err error) func(req *http.Request) (*http.Response, error) {
-		return func(_ *http.Request) (*http.Response, error) {
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Body:       body,
-			}, err
+		return func(req *http.Request) (*http.Response, error) {
+			require.Equal(t, "GET", req.Method, "expected a GET request, got: %s", req.Method)
+			path := req.URL.Path
+			query := req.URL.Query()
+
+			// the fake response for the watch request
+			if path == "/api/v1/namespaces/test-ns/pods" && query["fieldSelector"][0] == "status.phase=Running,metadata.name=test-pod" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+				}, nil
+			}
+
+			// the fake response for the pods/log request
+			if path == "/api/v1/namespaces/test-ns/pods/test-pod/log" && query["container"][0] == "some container" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       body,
+				}, err
+			}
+
+			err := fmt.Errorf("unexpected request: %+v", req)
+			require.NoError(t, err)
+			return nil, err
 		}
 	}
 
@@ -6161,17 +6865,15 @@ func Test_Executor_captureContainerLogs(t *testing.T) {
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			e := &executor{
-				pod: &api.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "test-ns"}},
-			}
-			e.options = &kubernetesOptions{}
+			e := newExecutor()
+			e.pod = &api.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "test-ns"}}
 
 			buf, err := trace.New()
 			require.NoError(t, err)
 			defer buf.Close()
 
 			trace := &common.Trace{Writer: buf}
-			e.BuildLogger = buildlogger.New(trace, logrus.WithFields(logrus.Fields{}))
+			e.BuildLogger = buildlogger.New(trace, logrus.WithFields(logrus.Fields{}), buildlogger.Options{})
 
 			isw := service_helpers.NewInlineServiceLogWriter(cName, trace)
 
@@ -6223,7 +6925,7 @@ func (frc *failingReadCloser) Close() error {
 	return nil
 }
 
-func Test_Executor_captureContainersLogs(t *testing.T) {
+func Test_Executor_captureServiceContainersLogs(t *testing.T) {
 	containers := []api.Container{
 		{Name: "not a service container"},
 		{Name: "svc-0-a service container", Image: "postgres"},
@@ -6246,12 +6948,10 @@ func Test_Executor_captureContainersLogs(t *testing.T) {
 	}
 
 	version, _ := testVersionAndCodec()
-	e := executor{
-		pod:        &api.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "test-ns"}},
-		kubeClient: testKubernetesClient(version, fake.CreateHTTPClient(fakeRoundTripper)),
-	}
-	e.BuildLogger = buildlogger.New(&common.Trace{Writer: &logs}, logrus.NewEntry(lentry))
-	e.Config.Kubernetes = &common.KubernetesConfig{}
+	e := newExecutor()
+	e.pod = &api.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "test-ns"}}
+	e.kubeClient = testKubernetesClient(version, fake.CreateHTTPClient(fakeRoundTripper))
+	e.BuildLogger = buildlogger.New(&common.Trace{Writer: &logs}, logrus.NewEntry(lentry), buildlogger.Options{})
 
 	ctx := context.Background()
 
@@ -6294,7 +6994,7 @@ func Test_Executor_captureContainersLogs(t *testing.T) {
 			}
 
 			e.prepareOptions(e.Build)
-			e.captureContainersLogs(ctx, containers)
+			e.captureServiceContainersLogs(ctx, containers)
 			tt.assert(t)
 		})
 	}
@@ -6440,4 +7140,320 @@ containers:
 			tc.verifyFn(t, &patchedPodSpec)
 		})
 	}
+}
+
+func TestRetryLimits(t *testing.T) {
+	tests := map[string]struct {
+		config                   common.KubernetesConfig
+		err                      error
+		expectedRetryCount       int
+		expectedLastRetryBackoff time.Duration
+	}{
+		"no retry limits": {
+			config:                   common.KubernetesConfig{},
+			err:                      syscall.ECONNRESET,
+			expectedRetryCount:       5,
+			expectedLastRetryBackoff: common.DefaultRequestRetryBackoffMax,
+		},
+		"retry limits": {
+			config: common.KubernetesConfig{
+				RequestRetryLimit: 6,
+				RequestRetryLimits: map[string]int{
+					syscall.ECONNRESET.Error(): 3,
+				},
+			},
+			err:                      syscall.ECONNRESET,
+			expectedRetryCount:       3,
+			expectedLastRetryBackoff: common.DefaultRequestRetryBackoffMax,
+		},
+		"retry limits fallback to default": {
+			config: common.KubernetesConfig{
+				RequestRetryLimit: 6,
+				RequestRetryLimits: map[string]int{
+					syscall.ECONNRESET.Error(): 3,
+				},
+			},
+			err:                      syscall.ECONNABORTED,
+			expectedRetryCount:       6,
+			expectedLastRetryBackoff: common.DefaultRequestRetryBackoffMax,
+		},
+		"retry limits with manually constructed error": {
+			config: common.KubernetesConfig{
+				RequestRetryLimit: 6,
+				RequestRetryLimits: map[string]int{
+					"error dialing backend": 2,
+				},
+			},
+			err:                      errors.New("error dialing backend"),
+			expectedRetryCount:       2,
+			expectedLastRetryBackoff: 1000 * time.Millisecond,
+		},
+		"retry limits with manually constructed error that contains retry key": {
+			config: common.KubernetesConfig{
+				RequestRetryLimit: 6,
+				RequestRetryLimits: map[string]int{
+					"error dialing backend": 2,
+				},
+			},
+			err:                      errors.New("--error dialing backend--"),
+			expectedRetryCount:       2,
+			expectedLastRetryBackoff: 1000 * time.Millisecond,
+		},
+		"retry with custom backoff max": {
+			config: common.KubernetesConfig{
+				RequestRetryBackoffMax: 4000,
+				RequestRetryLimits: map[string]int{
+					"error dialing backend": 6,
+				},
+			},
+			err:                      errors.New("--error dialing backend--"),
+			expectedRetryCount:       6,
+			expectedLastRetryBackoff: 4000 * time.Millisecond,
+		},
+		"retry with custom backoff max lower than default backoff min": {
+			config: common.KubernetesConfig{
+				RequestRetryBackoffMax: 300,
+				RequestRetryLimits: map[string]int{
+					"error dialing backend": 3,
+				},
+			},
+			err:                      errors.New("--error dialing backend--"),
+			expectedRetryCount:       3,
+			expectedLastRetryBackoff: common.RequestRetryBackoffMin,
+		},
+		"retry with custom backoff max between min and default max": {
+			config: common.KubernetesConfig{
+				RequestRetryBackoffMax: 1100,
+				RequestRetryLimits: map[string]int{
+					"error dialing backend": 3,
+				},
+			},
+			err:                      errors.New("--error dialing backend--"),
+			expectedRetryCount:       3,
+			expectedLastRetryBackoff: 1100 * time.Millisecond,
+		},
+	}
+
+	for tn, tt := range tests {
+		t.Run(tn, func(t *testing.T) {
+			e := newExecutor()
+			e.Config.Kubernetes = &tt.config
+
+			retryBackoffConfig := e.getRetryBackoffConfig()
+
+			backoff := &backoff.Backoff{Min: retryBackoffConfig.min, Max: retryBackoffConfig.max}
+
+			var counter int
+			var lastRetryBackoff time.Duration
+
+			err := retry.WithFn(e, func() error {
+				counter++
+				lastRetryBackoff = backoff.Duration()
+				return tt.err
+			}).Run()
+
+			require.Equal(t, err, tt.err)
+			require.Equal(t, tt.expectedRetryCount, counter)
+			require.Equal(t, tt.expectedLastRetryBackoff, lastRetryBackoff)
+		})
+	}
+}
+
+// TestContainerPullPolicies assert that all containers have the proper pull policies as configured in the job
+// definition
+// TODO(hhoerl): do we need to test this with any feature flags?
+func TestContainerPullPolicies(t *testing.T) {
+	allPullPolicies := []common.DockerPullPolicy{
+		"",
+		common.PullPolicyNever,
+		common.PullPolicyAlways,
+		common.PullPolicyIfNotPresent,
+	}
+
+	testCases := map[string]struct {
+		Services            common.Services
+		ServicesFromConfig  []common.Service
+		AllowedPullPolicies []common.DockerPullPolicy
+		DefaultPullPolicies common.StringOrArray
+
+		ExpectedPullPolicyPerContainer map[string]api.PullPolicy
+	}{
+		"with explicitly all pull policies enabled and services": {
+			AllowedPullPolicies: allPullPolicies,
+			Services: common.Services{
+				{Name: "withNone"},
+				{Name: "withAlways", PullPolicies: []common.DockerPullPolicy{common.PullPolicyAlways}},
+				{Name: "withINP", PullPolicies: []common.DockerPullPolicy{common.PullPolicyIfNotPresent}},
+				{Name: "withNever", PullPolicies: []common.DockerPullPolicy{common.PullPolicyNever}},
+			},
+			ExpectedPullPolicyPerContainer: map[string]api.PullPolicy{
+				"build":  api.PullPolicy(""),
+				"helper": api.PullPolicy(""),
+				"svc-0":  api.PullPolicy(""),
+				"svc-1":  api.PullAlways,
+				"svc-2":  api.PullIfNotPresent,
+				"svc-3":  api.PullNever,
+			},
+		},
+		"with explicit default pull policies": {
+			DefaultPullPolicies: common.StringOrArray{"always", "never"},
+			ExpectedPullPolicyPerContainer: map[string]api.PullPolicy{
+				"build":  api.PullAlways,
+				"helper": api.PullAlways,
+			},
+		},
+		"with allowed pull policies from build container pull policy": {
+			DefaultPullPolicies: common.StringOrArray{"never", "always"},
+			Services: common.Services{
+				{Name: "foo"},
+				{Name: "bar", PullPolicies: []common.DockerPullPolicy{"always"}},
+			},
+			ExpectedPullPolicyPerContainer: map[string]api.PullPolicy{
+				"build":  api.PullNever,
+				"helper": api.PullNever,
+				"svc-0":  api.PullNever,
+				"svc-1":  api.PullAlways,
+			},
+		},
+		"with nothing re pull policies set": {
+			Services: common.Services{
+				{Name: "foo"},
+			},
+			ExpectedPullPolicyPerContainer: map[string]api.PullPolicy{
+				"build":  api.PullPolicy(""),
+				"helper": api.PullPolicy(""),
+				"svc-0":  api.PullPolicy(""),
+			},
+		},
+		"services from config use the correct pull policy": {
+			DefaultPullPolicies: common.StringOrArray{"never", "if-not-present"},
+			ServicesFromConfig: []common.Service{
+				{Name: "from-toml"},
+			},
+			Services: common.Services{
+				{Name: "from-yaml-0", PullPolicies: []common.DockerPullPolicy{"if-not-present"}},
+				{Name: "from-yaml-1"},
+			},
+			ExpectedPullPolicyPerContainer: map[string]api.PullPolicy{
+				"build":  api.PullNever,
+				"helper": api.PullNever,
+				// services from config.toml come first
+				"svc-0": api.PullNever,
+				// then the services from the .gitlab-ci.yaml
+				"svc-1": api.PullIfNotPresent,
+				"svc-2": api.PullNever,
+			},
+		},
+	}
+
+	for tn, tc := range testCases {
+		t.Run(tn, func(t *testing.T) {
+			fakeKubeClient := testclient.NewSimpleClientset()
+
+			runnerConfig := &common.RunnerConfig{
+				RunnerSettings: common.RunnerSettings{
+					Kubernetes: &common.KubernetesConfig{
+						Image:               "some-build-image",
+						AllowedPullPolicies: tc.AllowedPullPolicies,
+						PullPolicy:          tc.DefaultPullPolicies,
+						Services:            tc.ServicesFromConfig,
+					},
+				},
+			}
+
+			build := &common.Build{
+				JobResponse: common.JobResponse{
+					Services: tc.Services,
+				},
+				Runner: &common.RunnerConfig{
+					RunnerSettings: common.RunnerSettings{
+						Kubernetes: &common.KubernetesConfig{},
+					},
+				},
+			}
+
+			executor := newExecutor()
+			executor.newKubeClient = func(_ *restclient.Config) (kubernetes.Interface, error) {
+				return fakeKubeClient, nil
+			}
+			executor.getKubeConfig = func(_ *common.KubernetesConfig, _ *overwrites) (*restclient.Config, error) {
+				return nil, nil
+			}
+
+			prepareOptions := common.ExecutorPrepareOptions{
+				Config: runnerConfig,
+				Build:  build,
+			}
+
+			err := executor.Prepare(prepareOptions)
+			require.NoError(t, err)
+
+			err = executor.setupBuildPod(context.TODO(), []api.Container{})
+			require.NoError(t, err)
+
+			// get all pods we've observed create requests for
+			pods := getActionObjects[*api.Pod](fakeKubeClient.Actions(), "create")
+			require.Len(t, pods, 1, "expected to observe exactly 1 pod creation")
+
+			pod := pods[0]
+			for containerName, expectedPullPolicy := range tc.ExpectedPullPolicyPerContainer {
+				container, err := containerByName(pod.Spec.Containers, containerName)
+				require.NoError(t, err, "container not found on pod")
+
+				actualPullPolicy := container.ImagePullPolicy
+				assert.Equal(t, expectedPullPolicy, actualPullPolicy, "expected pull policy %q on container %q, but got %q", expectedPullPolicy, containerName, actualPullPolicy)
+			}
+		})
+	}
+}
+
+func getActionObjects[T kuberuntime.Object](actions []k8stesting.Action, verb string) []T {
+	res := []T{}
+
+	for _, action := range actions {
+		if action.GetVerb() != verb {
+			continue
+		}
+
+		objectAction, ok := action.(interface {
+			GetObject() kuberuntime.Object
+		})
+		if !ok {
+			continue
+		}
+
+		obj, ok := objectAction.GetObject().(T)
+		if !ok {
+			continue
+		}
+
+		res = append(res, obj)
+	}
+
+	return res
+}
+
+func containerByName(containers []api.Container, name string) (api.Container, error) {
+	availableContainers := make([]string, len(containers))
+
+	for i, c := range containers {
+		availableContainers[i] = c.Name
+		if c.Name == name {
+			return c, nil
+		}
+	}
+
+	return api.Container{}, fmt.Errorf("container %q not found, available containers: %v", name, availableContainers)
+}
+
+func first[T comparable](options ...T) (T, error) {
+	var zero T
+
+	for _, item := range options {
+		if item != zero {
+			return item, nil
+		}
+	}
+
+	return zero, fmt.Errorf("no non-zero item in list of options: %+v", options)
 }

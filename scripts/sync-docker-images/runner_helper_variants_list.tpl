@@ -4,15 +4,9 @@ ubuntu-s390x-{{ .Revision }}
 ubuntu-arm64-{{ .Revision }}
 ubuntu-arm-{{ .Revision }}
 ubuntu-x86_64-{{ .Revision }}
-alpine3.15-x86_64-{{ .Revision }}-pwsh
 alpine3.16-x86_64-{{ .Revision }}-pwsh
 alpine3.17-x86_64-{{ .Revision }}-pwsh
 alpine3.18-x86_64-{{ .Revision }}-pwsh
-alpine3.15-ppc64le-{{ .Revision }}
-alpine3.15-s390x-{{ .Revision }}
-alpine3.15-arm64-{{ .Revision }}
-alpine3.15-arm-{{ .Revision }}
-alpine3.15-x86_64-{{ .Revision }}
 alpine3.16-ppc64le-{{ .Revision }}
 alpine3.16-s390x-{{ .Revision }}
 alpine3.16-arm64-{{ .Revision }}
@@ -28,6 +22,11 @@ alpine3.18-s390x-{{ .Revision }}
 alpine3.18-arm64-{{ .Revision }}
 alpine3.18-arm-{{ .Revision }}
 alpine3.18-x86_64-{{ .Revision }}
+alpine3.19-ppc64le-{{ .Revision }}
+alpine3.19-s390x-{{ .Revision }}
+alpine3.19-arm64-{{ .Revision }}
+alpine3.19-arm-{{ .Revision }}
+alpine3.19-x86_64-{{ .Revision }}
 alpine-latest-ppc64le-{{ .Revision }}
 alpine-latest-s390x-{{ .Revision }}
 alpine-latest-arm64-{{ .Revision }}
@@ -51,15 +50,9 @@ ubuntu-s390x-latest
 ubuntu-arm64-latest
 ubuntu-arm-latest
 ubuntu-x86_64-latest
-alpine3.15-x86_64-latest-pwsh
 alpine3.16-x86_64-latest-pwsh
 alpine3.17-x86_64-latest-pwsh
 alpine3.18-x86_64-latest-pwsh
-alpine3.15-ppc64le-latest
-alpine3.15-s390x-latest
-alpine3.15-arm64-latest
-alpine3.15-arm-latest
-alpine3.15-x86_64-latest
 alpine3.16-ppc64le-latest
 alpine3.16-s390x-latest
 alpine3.16-arm64-latest
@@ -75,6 +68,11 @@ alpine3.18-s390x-latest
 alpine3.18-arm64-latest
 alpine3.18-arm-latest
 alpine3.18-x86_64-latest
+alpine3.19-ppc64le-latest
+alpine3.19-s390x-latest
+alpine3.19-arm64-latest
+alpine3.19-arm-latest
+alpine3.19-x86_64-latest
 alpine-latest-ppc64le-latest
 alpine-latest-s390x-latest
 alpine-latest-arm64-latest

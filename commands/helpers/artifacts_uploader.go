@@ -36,7 +36,7 @@ type ArtifactsUploaderCommand struct {
 	common.JobCredentials
 	fileArchiver
 	meter.TransferMeterCommand
-	artifactMetadataGenerator
+	artifactStatementGenerator
 
 	network common.Network
 
@@ -187,11 +187,12 @@ func (c *ArtifactsUploaderCommand) Execute(*cli.Context) {
 	}
 
 	if c.GenerateArtifactsMetadata {
-		logrus.Infof("Generating artifacts metadata")
-		metadataFile, err := c.generateMetadataToFile(generateMetadataOptions{
+		logrus.Infof("Generating artifacts statement")
+
+		metadataFile, err := c.generateStatementToFile(generateStatementOptions{
 			artifactName: c.Name,
 			files:        c.files,
-			wd:           c.wd,
+			artifactsWd:  c.wd,
 			jobID:        c.ID,
 		})
 		if err != nil {
@@ -201,15 +202,16 @@ func (c *ArtifactsUploaderCommand) Execute(*cli.Context) {
 	}
 
 	// If the upload fails, exit with a non-zero exit code to indicate an issue?
-	logger := logrus.WithField("context", "artifacts-uploader")
-	retryable := retry.
-		New(c.Run).
-		WithCheck(c.shouldRetry).
-		WithLogrus(logger)
-
-	if err := retryable.Run(); err != nil {
+	if err := retry.WithFn(c, c.Run).Run(); err != nil {
 		logrus.Fatalln(err)
 	}
+}
+
+func (c *ArtifactsUploaderCommand) NewRetry() *retry.Retry {
+	return retry.
+		New().
+		WithCheck(c.shouldRetry).
+		WithLogrus(logrus.WithField("context", "artifacts-uploader"))
 }
 
 func (c *ArtifactsUploaderCommand) normalizeArgs() {

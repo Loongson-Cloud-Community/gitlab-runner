@@ -15,6 +15,7 @@ const NotHealthyCheckInterval = 300
 const ReloadConfigInterval = 3 * time.Second
 const DefaultUnhealthyRequestsLimit = 3
 const DefaultUnhealthyInterval = 60 * time.Minute
+const DefaultTraceFinalizeTimeout = 60 * time.Minute
 const DefaultWaitForServicesTimeout = 30
 const DefaultShutdownTimeout = 30 * time.Second
 const PreparationRetries = 3
@@ -22,6 +23,7 @@ const DefaultGetSourcesAttempts = 1
 const DefaultArtifactDownloadAttempts = 1
 const DefaultRestoreCacheAttempts = 1
 const DefaultExecutorStageAttempts = 1
+const DefaultAfterScriptIgnoreErrors = true
 const KubernetesPollInterval = 3
 const KubernetesPollTimeout = 180
 const KubernetesCleanupResourcesTimeout = 5 * time.Minute
@@ -34,6 +36,9 @@ const DefaultSessionTimeout = 30 * time.Minute
 const WaitForBuildFinishTimeout = 5 * time.Minute
 const SecretVariableDefaultsToFile = true
 const TokenResetIntervalFactor = 0.75
+const DefaultRequestRetryLimit = 5
+const RequestRetryBackoffMin = 500 * time.Millisecond
+const DefaultRequestRetryBackoffMax = 2000 * time.Millisecond
 
 const (
 	DefaultTraceOutputLimit = 4 * 1024 * 1024 // in bytes
@@ -100,11 +105,6 @@ func IncompatiblePullPolicyError(pullPolicy, allowedPullPolicies interface{}, pu
 		allowedPullPolicies: allowedPullPolicies,
 		pullPolicySource:    pullPolicySource,
 	}
-}
-
-type MaskOptions struct {
-	Phrases       []string
-	TokenPrefixes []string
 }
 
 // HTTP related constants
@@ -187,4 +187,6 @@ const (
 	XRatelimitLimit        = headers.XRatelimitLimit
 	XRatelimitRemaining    = headers.XRatelimitRemaining
 	XRatelimitReset        = headers.XRatelimitReset
+
+	PrivateToken = "PRIVATE-TOKEN"
 )

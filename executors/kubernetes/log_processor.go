@@ -8,6 +8,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -38,7 +39,7 @@ func (ls *logScanner) Err() error {
 type kubernetesLogStreamer struct {
 	kubernetesLogProcessorPodConfig
 
-	client       *kubernetes.Clientset
+	client       kubernetes.Interface
 	clientConfig *restclient.Config
 	executor     RemoteExecutor
 }
@@ -81,6 +82,8 @@ type logProcessor interface {
 	// consumers must read from the channel until it's closed
 	// consumers are also notified in case of error through the error channel
 	Process(ctx context.Context) (<-chan string, <-chan error)
+	// Finalize waits for all Goroutines called in Process() to finish.
+	Finalize()
 }
 
 //go:generate mockery --name=backoffCalculator --inpackage
@@ -94,6 +97,7 @@ type kubernetesLogProcessor struct {
 	backoff     backoffCalculator
 	logger      logrus.FieldLogger
 	logStreamer logStreamer
+	wg          sync.WaitGroup
 
 	logsOffset int64
 }
@@ -107,7 +111,7 @@ type kubernetesLogProcessorPodConfig struct {
 }
 
 func newKubernetesLogProcessor(
-	client *kubernetes.Clientset,
+	client kubernetes.Interface,
 	clientConfig *restclient.Config,
 	backoff backoffCalculator,
 	logger logrus.FieldLogger,
@@ -137,6 +141,10 @@ func (l *kubernetesLogProcessor) Process(ctx context.Context) (<-chan string, <-
 	}()
 
 	return outCh, errCh
+}
+
+func (l *kubernetesLogProcessor) Finalize() {
+	l.wg.Wait()
 }
 
 func (l *kubernetesLogProcessor) attach(ctx context.Context, outCh chan string, errCh chan error) {
@@ -231,6 +239,7 @@ func (l *kubernetesLogProcessor) processStream(ctx context.Context, outCh chan s
 }
 
 func (l *kubernetesLogProcessor) readLogs(ctx context.Context, logs io.Reader, outCh chan string) error {
+	var previousLogsOffset int64 = -1
 	logsScanner, linesCh := l.scan(ctx, logs)
 
 	for {
@@ -248,6 +257,17 @@ func (l *kubernetesLogProcessor) readLogs(ctx context.Context, logs io.Reader, o
 				l.logsOffset = newLogsOffset
 			}
 
+			// Helper when reading the log add a new line when the buffer doesn't end with a new line
+			// This makes the buffer size greater than the log offset shift
+			// When the buffer size is greater than the log offset shift and the additional character is a \n
+			// it can then be safely removed as it is likely the addition character added by helper
+			if l := len(logLine); previousLogsOffset != -1 &&
+				l > int(newLogsOffset-previousLogsOffset) && logLine[l-1] == '\n' {
+				logLine = logLine[:l-1]
+			}
+
+			previousLogsOffset = newLogsOffset
+
 			outCh <- logLine
 		}
 	}
@@ -260,7 +280,10 @@ func (l *kubernetesLogProcessor) scan(ctx context.Context, logs io.Reader) (*log
 	}
 
 	linesCh := make(chan string)
+	l.wg.Add(1)
+
 	go func() {
+		defer l.wg.Done()
 		defer close(linesCh)
 
 		// This goroutine will exit when the calling method closes the logs stream or the context is cancelled

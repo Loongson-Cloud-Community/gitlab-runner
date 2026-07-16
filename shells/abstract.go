@@ -11,12 +11,19 @@ import (
 	"strings"
 	"time"
 
-	"github.com/samber/lo"
 	"gitlab.com/gitlab-org/gitlab-runner/cache"
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/tls"
 )
+
+// When umask is disabled for the Kubernetes executor,
+// a hidden file, .giltab-build-uid-gid, is created in the `builds_dir` directory to assist the helper container
+// in retrieving the build image's configured `uid:gid`.
+// This information is then applied to the working directories to prevent them from being writable by anyone.
+const BuildUiGidFile = ".giltab-build-uid-gid"
+
+const StartupProbeFile = ".gitlab-startup-marker"
 
 var errUnknownGitStrategy = errors.New("unknown GIT_STRATEGY")
 
@@ -138,6 +145,11 @@ func (b *AbstractShell) cacheExtractor(ctx context.Context, w ShellWriter, info 
 		return common.ErrSkipBuildStage
 	}
 
+	if info.Build.IsFeatureFlagOn(featureflags.DisableUmaskForKubernetesExecutor) &&
+		info.Build.Runner.Shell == Bash {
+		b.changeFilesOwnership(w, info.Build, info.Build.CacheDir)
+	}
+
 	return nil
 }
 
@@ -157,8 +169,9 @@ func (b *AbstractShell) extractCacheOrFallbackCachesWrapper(
 		}
 	}
 
-	defaultFallbackCacheKey := info.Build.GetAllVariables().Value("CACHE_FALLBACK_KEY")
-
+	// We make sure that the CACHE_FALLBACK_KEY doesn't end with characters like space, slash and backslash
+	// TrimRight remove all occurrences of those character at the end of the fallback key
+	defaultFallbackCacheKey := sanitizeCacheFallbackKey(info.Build.GetAllVariables().Value("CACHE_FALLBACK_KEY"))
 	if defaultFallbackCacheKey != "" && !strings.HasSuffix(defaultFallbackCacheKey, "-protected") {
 		// The `-protected` suffix is reserved for protected refs, so we disallow it in the global variable.
 		allowedCacheKeys = append(allowedCacheKeys, defaultFallbackCacheKey)
@@ -166,8 +179,12 @@ func (b *AbstractShell) extractCacheOrFallbackCachesWrapper(
 
 	// Execute cache-extractor command. Failure is not fatal.
 	b.guardRunnerCommand(w, info.RunnerCommand, "Extracting cache", func() {
-		b.addExtractCacheCommand(ctx, w, info, cacheFile, allowedCacheKeys)
+		b.addExtractCacheCommand(ctx, w, info, cacheFile, allowedCacheKeys, cacheOptions.Paths)
 	})
+}
+
+func sanitizeCacheFallbackKey(fallbackKey string) string {
+	return strings.TrimRight(fallbackKey, " /\\")
 }
 
 func (b *AbstractShell) addExtractCacheCommand(
@@ -176,6 +193,7 @@ func (b *AbstractShell) addExtractCacheCommand(
 	info common.ShellScriptInfo,
 	cacheFile string,
 	cacheKeys []string,
+	cachePaths []string,
 ) {
 	cacheKey := cacheKeys[0]
 	args := []string{
@@ -184,8 +202,8 @@ func (b *AbstractShell) addExtractCacheCommand(
 		"--timeout", strconv.Itoa(info.Build.GetCacheRequestTimeout()),
 	}
 
-	if url := cache.GetCacheDownloadURL(ctx, info.Build, cacheKey); url != nil {
-		args = append(args, "--url", url.String())
+	if url := cache.GetCacheDownloadURL(ctx, info.Build, cacheKey); url.URL != nil {
+		args = append(args, "--url", url.URL.String())
 	}
 
 	w.Noticef("Checking cache for %s...", cacheKey)
@@ -193,9 +211,26 @@ func (b *AbstractShell) addExtractCacheCommand(
 	w.Noticef("Successfully extracted cache")
 	w.Else()
 	w.Warningf("Failed to extract cache")
+
+	// When extraction fails, remove the cache directories to avoid problems in cases
+	// where archives may have been partially extracted, leaving the cache in an inconsistent
+	// state. If we attempt to extract from fallback caches below, we'll remove the same set
+	// of directories if that fails.
+	if info.Build.IsFeatureFlagOn(featureflags.CleanUpFailedCacheExtract) {
+		for _, cachePath := range cachePaths {
+			w.Printf("Removing %s", cachePath)
+			w.RmDir(cachePath)
+		}
+	}
+
 	// We check that there is another key than the one we just used
 	if len(cacheKeys) > 1 {
-		b.addExtractCacheCommand(ctx, w, info, cacheFile, cacheKeys[1:])
+		_, cacheFile, err := b.cacheFile(info.Build, cacheKeys[1])
+		if err != nil {
+			w.Noticef("Skipping cache extraction due to %v", err)
+		} else {
+			b.addExtractCacheCommand(ctx, w, info, cacheFile, cacheKeys[1:], cachePaths)
+		}
 	}
 	w.EndIf()
 }
@@ -238,6 +273,11 @@ func (b *AbstractShell) downloadAllArtifacts(w ShellWriter, info common.ShellScr
 		}
 	})
 
+	if info.Build.IsFeatureFlagOn(featureflags.DisableUmaskForKubernetesExecutor) &&
+		info.Build.Runner.Shell == Bash {
+		b.changeFilesOwnership(w, info.Build, info.Build.CacheDir)
+	}
+
 	return nil
 }
 
@@ -275,6 +315,11 @@ func (b *AbstractShell) writeGetSourcesScript(_ context.Context, w ShellWriter, 
 		return err
 	}
 
+	if info.Build.IsFeatureFlagOn(featureflags.DisableUmaskForKubernetesExecutor) &&
+		info.Build.Runner.Shell == Bash {
+		b.changeFilesOwnership(w, info.Build, info.Build.FullProjectDir(), info.Build.TmpProjectDir())
+	}
+
 	b.guardGetSourcesScriptHooks(w, info, "post_clone_script", func() []string {
 		var s []string
 
@@ -289,6 +334,24 @@ func (b *AbstractShell) writeGetSourcesScript(_ context.Context, w ShellWriter, 
 
 		return s
 	})
+
+	return nil
+}
+
+func (b *AbstractShell) writeClearWorktreeScript(_ context.Context, w ShellWriter, info common.ShellScriptInfo) error {
+	// Sometimes repos can get into a state where `git clean` isn't enough. A simple
+	// example is if you have an untracked file in an uninitialised submodule.
+	// In this case `git rm -rf .` will delete the entire submodule, allowing
+	// a subsequent fetch to succeed.
+	w.Noticef("Deleting tracked and untracked files...")
+
+	projectDir := info.Build.FullProjectDir()
+
+	w.IfDirectory(projectDir)
+	w.Cd(projectDir)
+	w.Command("git", "rm", "-rf", "--ignore-unmatch", ".")
+	w.Command("git", "clean", "-ffdx")
+	w.EndIf()
 
 	return nil
 }
@@ -323,7 +386,13 @@ func (b *AbstractShell) writeExports(w ShellWriter, info common.ShellScriptInfo)
 }
 
 func (b *AbstractShell) writeGitSSLConfig(w ShellWriter, build *common.Build, where []string) {
-	repoURL, err := url.Parse(build.GetRemoteURL())
+	repoURLString, err := build.GetRemoteURL()
+	if err != nil {
+		w.Warningf("git SSL config: Can't get repository URL. %s", err)
+		return
+	}
+
+	repoURL, err := url.Parse(repoURLString)
 	if err != nil {
 		w.Warningf("git SSL config: Can't parse repository URL. %s", err)
 		return
@@ -397,27 +466,46 @@ func (b *AbstractShell) writeCloneFetchCmds(w ShellWriter, info common.ShellScri
 	return nil
 }
 
+func (b *AbstractShell) changeFilesOwnership(w ShellWriter, build *common.Build, dir ...string) {
+	// ensure all parts are quoted with single quotes, so that whitespaces
+	// and all don't trip us up and to ensure no unwanted variable expansion is happening
+	unquotedUidGidFile := fmt.Sprintf(`%s/%s`, build.RootDir, BuildUiGidFile)
+	quotedUidGidFile := fmt.Sprintf(`'%s'`, unquotedUidGidFile)
+	quotedDirs := make([]string, len(dir))
+	for i, d := range dir {
+		quotedDirs[i] = fmt.Sprintf(`'%s'`, d)
+	}
+
+	w.IfFile(unquotedUidGidFile) // IfFIle does use `%q` internally
+	w.Line(fmt.Sprintf(`chown -R "$(stat -c '%%u:%%g' %s)" %s`, quotedUidGidFile, strings.Join(quotedDirs, " ")))
+	w.EndIf()
+}
+
 func (b *AbstractShell) handleGetSourcesStrategy(w ShellWriter, build *common.Build) error {
 	projectDir := build.FullProjectDir()
 
 	switch build.GetGitStrategy() {
 	case common.GitFetch:
-		b.writeRefspecFetchCmd(w, build, projectDir)
+		return b.writeRefspecFetchCmd(w, build, projectDir)
 	case common.GitClone:
 		w.RmDir(projectDir)
-		b.writeRefspecFetchCmd(w, build, projectDir)
+		return b.writeRefspecFetchCmd(w, build, projectDir)
 	case common.GitNone:
 		w.Noticef("Skipping Git repository setup")
 		w.MkDir(projectDir)
+		return nil
+	case common.GitEmpty:
+		w.Noticef("Skipping Git repository setup and creating an empty build directory")
+		w.RmDir(projectDir)
+		w.MkDir(projectDir)
+		return nil
 	default:
 		return errUnknownGitStrategy
 	}
-
-	return nil
 }
 
 //nolint:funlen
-func (b *AbstractShell) writeRefspecFetchCmd(w ShellWriter, build *common.Build, projectDir string) {
+func (b *AbstractShell) writeRefspecFetchCmd(w ShellWriter, build *common.Build, projectDir string) error {
 	depth := build.GitInfo.Depth
 
 	if depth > 0 {
@@ -429,6 +517,7 @@ func (b *AbstractShell) writeRefspecFetchCmd(w ShellWriter, build *common.Build,
 	// initializing
 	templateDir := w.MkTmpDir("git-template")
 	templateFile := w.Join(templateDir, "config")
+	objectFormat := build.GetRepositoryObjectFormat()
 
 	if build.SafeDirectoryCheckout {
 		// Solves problem with newer Git versions when files existing in the working directory
@@ -451,29 +540,46 @@ func (b *AbstractShell) writeRefspecFetchCmd(w ShellWriter, build *common.Build,
 
 	b.writeGitCleanup(w, build.GetSubmoduleStrategy(), projectDir)
 
-	w.Command("git", "init", projectDir, "--template", templateDir)
+	if objectFormat != common.DefaultObjectFormat {
+		w.Command("git", "init", projectDir, "--template", templateDir, "--object-format", objectFormat)
+	} else {
+		w.Command("git", "init", projectDir, "--template", templateDir)
+	}
+
 	w.Cd(projectDir)
 
+	remoteURL, err := build.GetRemoteURL()
+	if err != nil {
+		return fmt.Errorf("writing fetch commands: %w", err)
+	}
+
+	if build.IsFeatureFlagOn(featureflags.GitURLsWithoutTokens) {
+		err := b.setupGitCredHelper(w, build)
+		if err != nil {
+			return fmt.Errorf("writing fetch commands: %w", err)
+		}
+	}
+
 	// Add `git remote` or update existing
-	w.IfCmd("git", "remote", "add", "origin", build.GetRemoteURL())
+	w.IfCmd("git", "remote", "add", "origin", remoteURL)
 	w.Noticef("Created fresh repository.")
 	w.Else()
-	w.Command("git", "remote", "set-url", "origin", build.GetRemoteURL())
+	w.Command("git", "remote", "set-url", "origin", remoteURL)
 	w.EndIf()
 
 	v := common.AppVersion
 	userAgent := fmt.Sprintf("http.userAgent=%s %s %s/%s", v.Name, v.Version, v.OS, v.Architecture)
 
-	fetchArgs := []string{"-c", userAgent, "fetch", "origin"}
+	fetchArgs := []string{"-c", userAgent, "fetch", "origin", "--no-recurse-submodules"}
 	fetchArgs = append(fetchArgs, build.GitInfo.Refspecs...)
 	if depth > 0 {
 		fetchArgs = append(fetchArgs, "--depth", strconv.Itoa(depth))
 	}
 
-	fetchArgs = append(fetchArgs, build.GetGitFetchFlags()...)
+	fetchArgs = append(fetchArgs, build.GetGitFetchFlags()...) //nolint:gocritic
 
 	if depth <= 0 {
-		fetchUnshallowArgs := append(fetchArgs, "--unshallow")
+		fetchUnshallowArgs := append(fetchArgs, "--unshallow") //nolint:gocritic
 
 		w.IfFile(".git/shallow")
 		w.Command("git", fetchUnshallowArgs...)
@@ -483,6 +589,33 @@ func (b *AbstractShell) writeRefspecFetchCmd(w ShellWriter, build *common.Build,
 	} else {
 		w.Command("git", fetchArgs...)
 	}
+
+	return nil
+}
+
+func (b *AbstractShell) setupGitCredHelper(w ShellWriter, build *common.Build) error {
+	shellName := build.Runner.Shell
+	if shellName == "" {
+		// GetDefaultShell will panic, if it can't find a default shell
+		shellName = common.GetDefaultShell()
+	}
+
+	shell := common.GetShell(shellName)
+	if shell == nil {
+		return fmt.Errorf("unknown shell %q", shellName)
+	}
+
+	remoteURL, err := build.GetRemoteURL()
+	if err != nil {
+		return fmt.Errorf("setting up git credential helper: %w", err)
+	}
+
+	credHelperCommand := "!" + shell.GetGitCredHelperCommand()
+	credSection := "credential." + remoteURL
+	w.Command("git", "config", credSection+".username", "gitlab-ci-token")
+	w.Command("git", "config", credSection+".helper", credHelperCommand)
+
+	return nil
 }
 
 func (b *AbstractShell) writeGitCleanup(w ShellWriter, submoduleStrategy common.SubmoduleStrategy, projectDir string) {
@@ -510,7 +643,7 @@ func (b *AbstractShell) writeGitCleanup(w ShellWriter, submoduleStrategy common.
 
 func (b *AbstractShell) writeCheckoutCmd(w ShellWriter, build *common.Build) {
 	w.Noticef("Checking out %s as detached HEAD (ref is %s)...", build.GitInfo.Sha[0:8], build.GitInfo.Ref)
-	w.Command("git", "checkout", "-f", "-q", build.GitInfo.Sha)
+	w.Command("git", "-c", "submodule.recurse=false", "checkout", "-f", "-q", build.GitInfo.Sha)
 
 	cleanFlags := build.GetGitCleanFlags()
 	if len(cleanFlags) > 0 {
@@ -539,7 +672,6 @@ func (b *AbstractShell) writeSubmoduleUpdateCmds(w ShellWriter, info common.Shel
 	return nil
 }
 
-//nolint:funlen
 func (b *AbstractShell) writeSubmoduleUpdateCmd(w ShellWriter, build *common.Build, recursive bool) error {
 	depth := build.GetSubmoduleDepth()
 
@@ -569,7 +701,12 @@ func (b *AbstractShell) writeSubmoduleUpdateCmd(w ShellWriter, build *common.Bui
 	w.Command("git", syncArgs...)
 
 	// Update / initialize submodules
-	updateArgs := append(build.GetURLInsteadOfArgs(), "submodule", "update", "--init")
+	gitURLArgs, err := build.GetURLInsteadOfArgs()
+	if err != nil {
+		return fmt.Errorf("writing submodule update commands: %w", err)
+	}
+
+	updateArgs := append(gitURLArgs, "submodule", "update", "--init") //nolint:gocritic
 	foreachArgs := []string{"submodule", "foreach"}
 	if recursive {
 		updateArgs = append(updateArgs, "--recursive")
@@ -593,6 +730,7 @@ func (b *AbstractShell) writeSubmoduleUpdateCmd(w ShellWriter, build *common.Bui
 
 	w.IfCmdWithOutput("git", updateArgs...)
 	w.Noticef("Updated submodules")
+	w.Command("git", syncArgs...)
 	w.Else()
 	// call sync and update again if the initial update fails
 	w.Warningf("Updating submodules failed. Retrying...")
@@ -605,7 +743,7 @@ func (b *AbstractShell) writeSubmoduleUpdateCmd(w ShellWriter, build *common.Bui
 
 	if !build.IsLFSSmudgeDisabled() {
 		w.IfCmd("git", "lfs", "version")
-		w.Command("git", append(append(build.GetURLInsteadOfArgs(), foreachArgs...), "git lfs pull")...)
+		w.Command("git", append(append(gitURLArgs, foreachArgs...), "git lfs pull")...)
 		w.EndIf()
 	}
 
@@ -650,7 +788,7 @@ func (b *AbstractShell) writeDownloadArtifactsScript(
 
 // Write the given string of commands using the provided ShellWriter object.
 func (b *AbstractShell) writeCommands(w ShellWriter, info common.ShellScriptInfo, prefix string, commands ...string) {
-	lo.ForEach(commands, func(command string, i int) {
+	writeCommand := func(i int, command string) {
 		command = strings.TrimSpace(command)
 		defer func() {
 			w.Line(command)
@@ -674,7 +812,11 @@ func (b *AbstractShell) writeCommands(w ShellWriter, info common.ShellScriptInfo
 		} else {
 			w.Noticef("$ %s # collapsed multi-line command", command[:nlIndex])
 		}
-	})
+	}
+
+	for i, command := range commands {
+		writeCommand(i, command)
+	}
 }
 
 func stringifySectionOptions(opts []string) string {
@@ -836,7 +978,10 @@ func (b *AbstractShell) addCacheUploadCommand(
 	// Generate cache upload address
 	args = append(args, getCacheUploadURL(ctx, info.Build, cacheKey)...)
 
-	env := cache.GetCacheUploadEnv(info.Build, cacheKey)
+	env, err := cache.GetCacheUploadEnv(ctx, info.Build, cacheKey)
+	if err != nil {
+		w.Warningf("Unable to generate cache upload environment: %v", err)
+	}
 
 	// Execute cache-archiver command. Failure is not fatal.
 	b.guardRunnerCommand(w, info.RunnerCommand, "Creating cache", func() {
@@ -864,13 +1009,12 @@ func getCacheUploadURL(ctx context.Context, build *common.Build, cacheKey string
 	}
 
 	uploadURL := cache.GetCacheUploadURL(ctx, build, cacheKey)
-	if uploadURL == nil {
+	if uploadURL.URL == nil {
 		return []string{}
 	}
 
-	urlArgs := []string{"--url", uploadURL.String()}
-	httpHeaders := cache.GetCacheUploadHeaders(build, cacheKey)
-	for key, values := range httpHeaders {
+	urlArgs := []string{"--url", uploadURL.URL.String()}
+	for key, values := range uploadURL.Headers {
 		for _, value := range values {
 			urlArgs = append(urlArgs, "--header", fmt.Sprintf("%s: %s", key, value))
 		}
@@ -949,6 +1093,14 @@ func (b *AbstractShell) shouldGenerateArtifactsMetadata(info common.ShellScriptI
 }
 
 func (b *AbstractShell) generateArtifactsMetadataArgs(info common.ShellScriptInfo) []string {
+	schemaVersion := info.Build.Variables.Get("SLSA_PROVENANCE_SCHEMA_VERSION")
+	if schemaVersion == "" {
+		// specify a value so the CLI can parse the arguments correctly
+		// avoid specifying a proper default here to avoid duplication
+		// the artifact metadata command will handle that separately
+		schemaVersion = "unknown"
+	}
+
 	args := []string{
 		"--generate-artifacts-metadata",
 		"--runner-id",
@@ -967,6 +1119,8 @@ func (b *AbstractShell) generateArtifactsMetadataArgs(info common.ShellScriptInf
 		info.Build.StartedAt().Format(time.RFC3339),
 		"--ended-at",
 		time.Now().Format(time.RFC3339),
+		"--schema-version",
+		schemaVersion,
 	}
 
 	for _, variable := range info.Build.Variables {
@@ -1092,7 +1246,7 @@ func (b *AbstractShell) writeCleanupScript(_ context.Context, w ShellWriter, inf
 
 func (b *AbstractShell) writeCleanupBuildDirectoryScript(w ShellWriter, info common.ShellScriptInfo) error {
 	switch info.Build.GetGitStrategy() {
-	case common.GitClone:
+	case common.GitClone, common.GitEmpty:
 		w.RmDir(info.Build.FullProjectDir())
 	case common.GitFetch:
 		b.writeCdBuildDir(w, info)
@@ -1116,11 +1270,11 @@ func (b *AbstractShell) writeCleanupBuildDirectoryScript(w ShellWriter, info com
 			}
 
 			if len(cleanFlags) > 0 {
-				submoduleCleanArgs := append(submoduleArgs, append([]string{"git"}, cleanArgs...)...)
+				submoduleCleanArgs := append(submoduleArgs, append([]string{"git"}, cleanArgs...)...) //nolint:gocritic
 				w.Command("git", submoduleCleanArgs...)
 			}
 
-			submoduleResetArgs := append(submoduleArgs, append([]string{"git"}, resetArgs...)...)
+			submoduleResetArgs := append(submoduleArgs, append([]string{"git"}, resetArgs...)...) //nolint:gocritic
 			w.Command("git", submoduleResetArgs...)
 		}
 	case common.GitNone:
@@ -1142,6 +1296,7 @@ func (b *AbstractShell) writeScript(
 	methods := map[common.BuildStage]func(context.Context, ShellWriter, common.ShellScriptInfo) error{
 		common.BuildStagePrepare:                  b.writePrepareScript,
 		common.BuildStageGetSources:               b.writeGetSourcesScript,
+		common.BuildStageClearWorktree:            b.writeClearWorktreeScript,
 		common.BuildStageRestoreCache:             b.writeRestoreCacheScript,
 		common.BuildStageDownloadArtifacts:        b.writeDownloadArtifactsScript,
 		common.BuildStageAfterScript:              b.writeAfterScript,

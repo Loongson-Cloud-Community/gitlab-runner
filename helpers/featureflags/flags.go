@@ -7,7 +7,6 @@ import (
 )
 
 const (
-	CmdDisableDelayedErrorLevelExpansion string = "FF_CMD_DISABLE_DELAYED_ERROR_LEVEL_EXPANSION"
 	NetworkPerBuild                      string = "FF_NETWORK_PER_BUILD"
 	UseLegacyKubernetesExecutionStrategy string = "FF_USE_LEGACY_KUBERNETES_EXECUTION_STRATEGY"
 	UseDirectDownload                    string = "FF_USE_DIRECT_DOWNLOAD"
@@ -20,11 +19,9 @@ const (
 	UsePowershellPathResolver            string = "FF_USE_POWERSHELL_PATH_RESOLVER"
 	UseDynamicTraceForceSendInterval     string = "FF_USE_DYNAMIC_TRACE_FORCE_SEND_INTERVAL"
 	ScriptSections                       string = "FF_SCRIPT_SECTIONS"
-	UseNewShellEscape                    string = "FF_USE_NEW_SHELL_ESCAPE"
 	EnableJobCleanup                     string = "FF_ENABLE_JOB_CLEANUP"
 	KubernetesHonorEntrypoint            string = "FF_KUBERNETES_HONOR_ENTRYPOINT"
 	PosixlyCorrectEscapes                string = "FF_POSIXLY_CORRECT_ESCAPES"
-	UseImprovedURLMasking                string = "FF_USE_IMPROVED_URL_MASKING"
 	ResolveFullTLSChain                  string = "FF_RESOLVE_FULL_TLS_CHAIN"
 	DisablePowershellStdin               string = "FF_DISABLE_POWERSHELL_STDIN"
 	UsePodActiveDeadlineSeconds          string = "FF_USE_POD_ACTIVE_DEADLINE_SECONDS"
@@ -38,6 +35,15 @@ const (
 	UseInitWithDockerExecutor            string = "FF_USE_INIT_WITH_DOCKER_EXECUTOR"
 	LogImagesConfiguredForJob            string = "FF_LOG_IMAGES_CONFIGURED_FOR_JOB"
 	UseDockerAutoscalerDialStdio         string = "FF_USE_DOCKER_AUTOSCALER_DIAL_STDIO"
+	CleanUpFailedCacheExtract            string = "FF_CLEAN_UP_FAILED_CACHE_EXTRACT"
+	UseWindowsJobObject                  string = "FF_USE_WINDOWS_JOB_OBJECT"
+	UseTimestamps                        string = "FF_TIMESTAMPS"
+	DisableAutomaticTokenRotation        string = "FF_DISABLE_AUTOMATIC_TOKEN_ROTATION"
+	UseLegacyGCSCacheAdapter             string = "FF_USE_LEGACY_GCS_CACHE_ADAPTER"
+	DisableUmaskForKubernetesExecutor    string = "FF_DISABLE_UMASK_FOR_KUBERNETES_EXECUTOR"
+	UseLegacyS3CacheAdapter              string = "FF_USE_LEGACY_S3_CACHE_ADAPTER"
+	GitURLsWithoutTokens                 string = "FF_GIT_URLS_WITHOUT_TOKENS"
+	WaitForPodReachable                  string = "FF_WAIT_FOR_POD_TO_BE_REACHABLE"
 )
 
 type FeatureFlag struct {
@@ -55,12 +61,10 @@ type FeatureFlag struct {
 // basing on the values below
 var flags = []FeatureFlag{
 	{
-		Name:            CmdDisableDelayedErrorLevelExpansion,
-		DefaultValue:    false,
-		Deprecated:      false,
-		ToBeRemovedWith: "",
-		Description: "Disables [EnableDelayedExpansion](https://ss64.com/nt/delayedexpansion.html) for " +
-			"error checking for when using [Window Batch](../shells/index.md#windows-batch) shell",
+		Name:         "FF_TEST_FEATURE",
+		DefaultValue: false,
+		Deprecated:   true,
+		Description:  "FF_TEST_FEATURE is a feature flag that is used to test the feature flag functionality in tests.",
 	},
 	{
 		Name:            NetworkPerBuild,
@@ -125,12 +129,12 @@ var flags = []FeatureFlag{
 	},
 	{
 		Name:            UseWindowsLegacyProcessStrategy,
-		DefaultValue:    true,
+		DefaultValue:    false,
 		Deprecated:      false,
 		ToBeRemovedWith: "",
-		Description: "When disabled, processes that Runner creates on Windows (shell and custom executor) will be " +
-			"created with additional setup that should improve process termination. This is currently experimental " +
-			"and how we setup these processes may change as we continue to improve this. When set to `true`, legacy " +
+		Description: "In GitLab Runner 16.10 and later, the default is `false`. In GitLab Runner 16.9 and earlier, the default is `true`. " +
+			"When disabled, processes that Runner creates on Windows (shell and custom executor) will be " +
+			"created with additional setup that should improve process termination. When set to `true`, legacy " +
 			"process setup is used. To successfully and gracefully drain a Windows Runner, this feature flag should " +
 			"be set to `false`.",
 	},
@@ -169,13 +173,6 @@ var flags = []FeatureFlag{
 			"displayed within the job log output terminal.",
 	},
 	{
-		Name:            UseNewShellEscape,
-		DefaultValue:    false,
-		Deprecated:      false,
-		ToBeRemovedWith: "",
-		Description:     "When enabled, a faster implementation of shell escape is used.",
-	},
-	{
 		Name:            EnableJobCleanup,
 		DefaultValue:    false,
 		Deprecated:      false,
@@ -200,15 +197,6 @@ var flags = []FeatureFlag{
 		Description: "When enabled, [POSIX shell escapes](https://pubs.opengroup.org/onlinepubs/9699919799/utilities/V3_chap02.html#tag_18_02) " +
 			"are used rather than [`bash`-style ANSI-C quoting](https://www.gnu.org/software/bash/manual/html_node/Quoting.html). " +
 			"This should be enabled if the job environment uses a POSIX-compliant shell.",
-	},
-	{
-		Name:         UseImprovedURLMasking,
-		DefaultValue: false,
-		Deprecated:   false,
-		Description: "When enabled, any sensitive URL parameters are masked no matter where they appear in the trace " +
-			"log output. When this is disabled, sensitive URL parameters are only masked in select places and can " +
-			"[occasionally be revealed](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/4625). This feature " +
-			"flag can only be configured via Runner's config and not from a job.",
 	},
 	{
 		Name:         ResolveFullTLSChain,
@@ -243,7 +231,7 @@ var flags = []FeatureFlag{
 		Description: "When enabled, the [pod `activeDeadlineSeconds`]" +
 			"(https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#lifecycle)" +
 			" is set to the CI/CD job timeout. This flag affects the " +
-			"[pod's lifecycle](../executors/kubernetes.md#pod-lifecycle).",
+			"[pod's lifecycle](../executors/kubernetes/index.md#pod-lifecycle).",
 	},
 	{
 		Name:            UseAdvancedPodSpecConfiguration,
@@ -252,7 +240,7 @@ var flags = []FeatureFlag{
 		ToBeRemovedWith: "",
 		Description: "When enabled, the user can set an entire whole pod specification in the `config.toml` file. " +
 			"For more information, see [Overwrite generated pod specifications (Experiment)]" +
-			"(../executors/kubernetes.md#overwrite-generated-pod-specifications).",
+			"(../executors/kubernetes/index.md#overwrite-generated-pod-specifications).",
 	},
 	{
 		Name:         SetPermissionsBeforeCleanup,
@@ -269,9 +257,12 @@ var flags = []FeatureFlag{
 	},
 	{
 		Name:         RetrievePodWarningEvents,
-		DefaultValue: false,
-		Deprecated:   false,
-		Description:  "When enabled, all warning events associated with the Pod are retrieved when the job fails.",
+		DefaultValue: true,
+		Deprecated:   true,
+		Description: "When enabled, all warning events associated with the pod are retrieved when the job fails. " +
+			"This flag was deprecated in GitLab Runner 17.2 and is planned for removal in 18.0. " +
+			"In GitLab Runner 17.2 and later, pod warning events are retrieved and logged unconditionally. " +
+			"However, no failure occurs even if RBAC permissions are missing.",
 	},
 	{
 		Name:         PrintPodEvents,
@@ -291,7 +282,7 @@ var flags = []FeatureFlag{
 		DefaultValue: false,
 		Deprecated:   false,
 		Description: "When enabled, `dumb-init` is used to execute all the scripts. " +
-			"This allows `dumb-init` to run as the first process in the helper and build container. It is only supported in the attach mode.",
+			"This allows `dumb-init` to run as the first process in the helper and build container.",
 	},
 	{
 		Name:         UseInitWithDockerExecutor,
@@ -311,6 +302,72 @@ var flags = []FeatureFlag{
 		Deprecated:   false,
 		Description: "When enabled (the default), `docker system stdio` is used to tunnel to the remote Docker daemon. When disabled, for SSH connections " +
 			"a native SSH tunnel is used, and for WinRM connections a 'fleeting-proxy' helper binary is first deployed.",
+	},
+	{
+		Name:         CleanUpFailedCacheExtract,
+		DefaultValue: false,
+		Deprecated:   false,
+		Description: "When enabled, commands are inserted into build scripts to detect a failed cache extraction " +
+			"and clean up partial cache contents left behind.",
+	},
+	{
+		Name:         UseWindowsJobObject,
+		DefaultValue: false,
+		Deprecated:   false,
+		Description: "When enabled, a job object is created for each process that the runner creates on Windows " +
+			"with the shell and custom executors. To force-kill the processes, the runner closes " +
+			"the job object. This should improve the termination of difficult-to-kill processes.",
+	},
+	{
+		Name:         UseTimestamps,
+		DefaultValue: false,
+		Deprecated:   false,
+		Description:  "When enabled timestamps are added to the beginning of each log trace line.",
+	},
+	{
+		Name:         DisableAutomaticTokenRotation,
+		DefaultValue: false,
+		Deprecated:   false,
+		Description:  "When enabled, it restricts automatic token rotation and logs a warning when the token is about to expire.",
+	},
+	{
+		Name:         UseLegacyGCSCacheAdapter,
+		DefaultValue: false,
+		Deprecated:   false,
+		Description: "When enabled, the legacy GCS Cache adapter is used. When disabled (default), a newer GCS Cache adapter is used which uses Google Cloud Storage's SDK " +
+			"for authentication. This should resolve authentication problems in environments that the legacy adapter struggled with, such as workload identity " +
+			"configurations in GKE.",
+	},
+	{
+		Name:            DisableUmaskForKubernetesExecutor,
+		DefaultValue:    false,
+		Deprecated:      false,
+		ToBeRemovedWith: "",
+		Description: "When enabled, removes the `umask 0000` call for jobs executed with the Kubernetes " +
+			"executor. Instead, the runner tries to discover the user ID (UID) and group ID (GID) of the user the build container runs as. " +
+			"The runner also changes the ownership of the working directory and files by running the `chown` " +
+			"command in the predefined container (after updating sources, restoring cache, and downloading artifacts).",
+	},
+	{
+		Name:         UseLegacyS3CacheAdapter,
+		DefaultValue: false,
+		Deprecated:   false,
+		Description: "When enabled, the legacy S3 Cache adapter is used. When disabled (default), a newer S3 Cache adapter is used which uses Amazon's S3 SDK " +
+			"for authentication. This should resolve authentication problems in environments that the legacy adapter struggled with, such as custom STS endpoints.",
+	},
+	{
+		Name:         GitURLsWithoutTokens,
+		DefaultValue: false,
+		Deprecated:   false,
+		Description: "When enabled, GitLab Runner doesn't embed the job token anywhere during Git configuration or command " +
+			"execution. Instead, it sets up a Git credential helper that uses the environment variable to obtain the job token. " +
+			"This approach limits token storage and reduces the potential for leaks.",
+	},
+	{
+		Name:         WaitForPodReachable,
+		DefaultValue: false,
+		Deprecated:   false,
+		Description:  "When enabled, the runner waits for the Pod status to be 'Running', and for the Pod to be ready with its certificates attached.",
 	},
 }
 

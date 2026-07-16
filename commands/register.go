@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"runtime"
@@ -15,9 +16,16 @@ import (
 	"github.com/urfave/cli"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
-	"gitlab.com/gitlab-org/gitlab-runner/helpers/ssh"
 	"gitlab.com/gitlab-org/gitlab-runner/network"
 	"gitlab.com/gitlab-org/gitlab-runner/shells"
+
+	// Force to load shell executor, executes init() on them
+	_ "gitlab.com/gitlab-org/gitlab-runner/executors/custom"
+	_ "gitlab.com/gitlab-org/gitlab-runner/executors/docker"
+	_ "gitlab.com/gitlab-org/gitlab-runner/executors/parallels"
+	_ "gitlab.com/gitlab-org/gitlab-runner/executors/shell"
+	_ "gitlab.com/gitlab-org/gitlab-runner/executors/ssh"
+	_ "gitlab.com/gitlab-org/gitlab-runner/executors/virtualbox"
 )
 
 type configTemplate struct {
@@ -76,7 +84,7 @@ type RegisterCommand struct {
 	TagList           string `long:"tag-list" env:"RUNNER_TAG_LIST" description:"Tag list"`
 	NonInteractive    bool   `short:"n" long:"non-interactive" env:"REGISTER_NON_INTERACTIVE" description:"Run registration unattended"`
 	LeaveRunner       bool   `long:"leave-runner" env:"REGISTER_LEAVE_RUNNER" description:"Don't remove runner if registration fails"`
-	RegistrationToken string `short:"r" long:"registration-token" env:"REGISTRATION_TOKEN" description:"Runner's registration token"`
+	RegistrationToken string `short:"r" long:"registration-token" env:"REGISTRATION_TOKEN" description:"Runner's registration token (deprecated, use --token)"`
 	RunUntagged       bool   `long:"run-untagged" env:"REGISTER_RUN_UNTAGGED" description:"Register to run untagged builds; defaults to 'true' when 'tag-list' is empty"`
 	Locked            bool   `long:"locked" env:"REGISTER_LOCKED" description:"Lock Runner for current project, defaults to 'true'"`
 	AccessLevel       string `long:"access-level" env:"REGISTER_ACCESS_LEVEL" description:"Set access_level of the runner to not_protected or ref_protected; defaults to not_protected"`
@@ -109,6 +117,9 @@ func (s *RegisterCommand) askOnce(prompt string, result *string, allowEmpty bool
 	}
 
 	data, _, err := s.reader.ReadLine()
+	if err == io.EOF && !s.NonInteractive {
+		logrus.Panicln("Unexpected EOF. Did you mean to use --non-interactive?")
+	}
 	if err != nil {
 		panic(err)
 	}
@@ -328,7 +339,6 @@ func (s *RegisterCommand) doLegacyRegisterRunner() {
 	s.registered = true
 }
 
-//nolint:funlen
 func (s *RegisterCommand) askExecutorOptions() {
 	kubernetes := s.Kubernetes
 	machine := s.Machine
@@ -357,6 +367,10 @@ func (s *RegisterCommand) askExecutorOptions() {
 			s.askDocker()
 		},
 		"docker": func() {
+			s.Docker = docker
+			s.askDocker()
+		},
+		"docker-autoscaler": func() {
 			s.Docker = docker
 			s.askDocker()
 		},
@@ -549,7 +563,7 @@ func newRegisterCommand() *RegisterCommand {
 				Cache:      &common.CacheConfig{},
 				Machine:    &common.DockerMachine{},
 				Docker:     &common.DockerConfig{},
-				SSH:        &ssh.Config{},
+				SSH:        &common.SshConfig{},
 				Parallels:  &common.ParallelsConfig{},
 				VirtualBox: &common.VirtualBoxConfig{},
 			},

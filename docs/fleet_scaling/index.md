@@ -1,10 +1,12 @@
 ---
 stage: Verify
 group: Runner
-info: To determine the technical writer assigned to the Stage/Group associated with this page, see https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
+info: >-
+  To determine the technical writer assigned to the Stage/Group associated with
+  this page, see
+  https://handbook.gitlab.com/handbook/product/ux/technical-writing/#assignments
 ---
-
-# Plan and operate a fleet of shared runners
+# Plan and operate a fleet of instance or group runners
 
 This guide contains best practices for scaling a fleet of runners in a shared service model.
 
@@ -124,30 +126,74 @@ When GitLab Runner is set up for autoscaling, you can configure a runner to act 
 You can do this with the `docker-machine` or `kubernetes` executors. In this type of
 manager-only configuration, the runner agent is itself not executing any CI/CD jobs.
 
-#### [Docker Machine executor](../executors/docker_machine.md)
+#### Docker Machine executor
+
+With the [Docker Machine executor](../executors/docker_machine.md):
 
 - The runner manager provisions on-demand virtual machine instances with Docker.
 - On these VMs, GitLab Runner executes the CI/CD jobs using a container image that you specify in your `.gitlab-ci.yml` file.
 - You should test the performance of your CI/CD jobs on various machine types.
 - You should consider optimizing your compute hosts based on speed or cost.
 
-#### [Kubernetes executor](../executors/kubernetes.md)
+#### Kubernetes executor
+
+With the [Kubernetes executor](../executors/kubernetes/index.md):
 
 - The runner manager provisions pods on the target Kubernetes cluster.
 - The CI/CD jobs are executed on each pod, which is comprised of multiple containers.
 - The pods used for job execution typically require more compute and memory resources than the pod that hosts the runner manager.
 
-### Reusing a runner configuration
+#### Reusing a runner configuration
 
-Runners registered with the same authentication token and different `system_id` values become grouped under a single runner. Grouped runners can be reused to run different jobs by multiple runner managers.
+Each runner manager associated with the same runner authentication token is assigned a `system_id` identifier.
+The `system_id` identifies the machine where the runner is being used. Runners registered with the same authentication token are grouped under a single runner entry by a unique `system_id.`
 
-The `system_id` is generated each time the GitLab Runner application starts and when the
-configuration is saved, and identifies the machine where the runner is being used.
-The `system_id` is saved to the `.runner_system_id` file, in the same folder as the `config.toml`.
+Grouping similar runners under a single configuration simplifies runner fleet operations.
 
-## Configure instance-level shared runners
+Here is an example scenario where you can group similar runners under a single configuration:
 
-Using instance-level shared runners in an autoscaling configuration (where a runner acts as a "runner manager")
+A platform administrator needs to provide multiple runners with the same underlying virtual machine instance sizes (2 vCPU, 8GB RAM) using the tag `docker-builds-2vCPU-8GB`. They want at least two such runners, either for high availability or scaling.
+Instead of creating two distinct runner entries in the UI, the administrator can create one runner configuration for all runners with the same compute instance size. They can reuse the authentication token for the runner configuration to register multiple runners.
+Each registered runner inherits the `docker-builds-2vCPU-8GB` tag.
+For all child runners of a single runner configuration, `system_id` acts as a unique identifier.
+
+Grouped runners can be reused to run different jobs by multiple runner managers.
+
+GitLab Runner generates the `system_id` at startup or when the configuration is saved. The `system_id` is saved to the
+`.runner_system_id` file in the same directory as the
+[`config.toml`](../configuration/advanced-configuration.md), and displays in job logs and the runner
+administration page.
+
+##### Generating `system_id` identifiers
+
+To generate the `system_id`, GitLab Runner attempts to derive a unique system identifier from hardware identifiers
+(for instance, `/etc/machine-id` in some Linux distributions).
+If not successful, GitLab Runner uses a random identifier to generate the `system_id`.
+
+The `system_id` has one the following prefixes:
+
+- `r_`: GitLab Runner assigned a random identifier.
+- `s_`: GitLab Runner assigned a unique system identifier from hardware identifiers.
+
+It is important to take this into account when creating container images for example, so that the `system_id` is not
+hard-coded into the image. If the `system_id` is hard-coded, you cannot distinguish between hosts
+executing a given job.
+
+##### Delete runners and runner managers
+
+To delete runners and runner managers registered with a runner registration token (deprecated), use the `gitlab-runner unregister`
+command.
+
+To delete runners and runner managers created with a runner authentication token, use the
+[UI](https://docs.gitlab.com/ee/ci/runners/runners_scope.html#delete-instance-runners) or
+[API](https://docs.gitlab.com/ee/api/runners.html#delete-a-runner).
+Runners created with a runner authentication token are reusable configurations that can be reused in multiple machines.
+If you use the [`gitlab-runner unregister`](../commands/index.md#gitlab-runner-unregister) command, only the
+runner manager is deleted, not the runner.
+
+## Configure instance runners
+
+Using instance runners in an autoscaling configuration (where a runner acts as a "runner manager")
 is an efficient and effective way to start.
 
 The compute capacity of the infrastructure stack where you host your VMs or pods depends on:
@@ -158,7 +204,7 @@ The compute capacity of the infrastructure stack where you host your VMs or pods
 You will probably need to adjust your computing capacity after you start
 running CI/CD workloads and analyzing the performance over time.
 
-For configurations that use instance-level shared runners with an autoscaling executor,
+For configurations that use instance runners with an autoscaling executor,
 we recommend that you start with, at minimum, two runner managers.
 
 The total number of runner managers you may need over time depends on:

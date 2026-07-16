@@ -11,14 +11,18 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 )
 
+type PresignedURL struct {
+	URL     *url.URL
+	Headers http.Header
+}
+
 //go:generate mockery --name=Adapter --inpackage
 type Adapter interface {
-	GetDownloadURL(context.Context) *url.URL
-	GetUploadURL(context.Context) *url.URL
-	GetUploadHeaders() http.Header
+	GetDownloadURL(context.Context) PresignedURL
+	GetUploadURL(context.Context) PresignedURL
 
 	GetGoCloudURL(context.Context) *url.URL
-	GetUploadEnv() map[string]string
+	GetUploadEnv(context.Context) (map[string]string, error)
 }
 
 type Factory func(config *common.CacheConfig, timeout time.Duration, objectName string) (Adapter, error)
@@ -64,7 +68,7 @@ func Factories() *FactoriesMap {
 	return factories
 }
 
-func CreateAdapter(cacheConfig *common.CacheConfig, timeout time.Duration, objectName string) (Adapter, error) {
+func getCreateAdapter(cacheConfig *common.CacheConfig, timeout time.Duration, objectName string) (Adapter, error) {
 	create, err := Factories().Find(cacheConfig.Type)
 	if err != nil {
 		return nil, fmt.Errorf("cache factory not found: %w", err)
